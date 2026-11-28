@@ -154,6 +154,19 @@ def _load_local(cfg: dict):
         return _local_model
 
 
+_src_lang_override = None
+
+
+def set_source_language(lang) -> None:
+    """Whisper-detected language used as translation source."""
+    global _src_lang_override
+    _src_lang_override = lang
+
+
+def _state_src_lang():
+    return _src_lang_override
+
+
 def translate_local(text: str, cfg: dict) -> str:
     if not text.strip():
         return text
@@ -188,37 +201,43 @@ def translate_local(text: str, cfg: dict) -> str:
         return tok.decode(out[0], skip_special_tokens=True).strip()
 
     try:
+        import tr_langs as _tl
+
         if "nllb" in repo:
-            # explicit direction: translate INTO lang (auto -> English)
-            if lang == "ru":
-                src, tgt = "eng_Latn", "rus_Cyrl"
-            else:
-                src, tgt = "rus_Cyrl", "eng_Latn"
+            tgt_short = lang if lang != "auto" else "en"
+            tgt = _tl.nllb_code(tgt_short)
+            src_short = _state_src_lang() or "ru"
+            src = _tl.nllb_code(src_short)
+            if src == tgt:
+                # same language -> no translate needed
+                return text
             tok.src_lang = src
             tgt_id = tok.convert_tokens_to_ids(tgt)
             return gen(src_lang=src, tgt_token=tgt_id)
 
         if "m2m100" in repo:
-            if lang == "ru":
-                src, tgt = "en", "ru"
-            else:
-                src, tgt = "ru", "en"
+            tgt_short = lang if lang != "auto" else "en"
+            tgt = _tl.m2m_code(tgt_short)
+            src_short = _state_src_lang() or "ru"
+            src = _tl.m2m_code(src_short)
+            if src == tgt:
+                return text
             tok.src_lang = src
             tgt_id = tok.convert_tokens_to_ids(tgt)
             return gen(src_lang=src, tgt_token=tgt_id)
 
-        # opus-mt pair models
+        # opus-mt pair models: target is fixed by the pair
         if "en-ru" in repo:
             src, tgt = "en", "ru"
         elif "ru-en" in repo:
             src, tgt = "ru", "en"
         elif "mul-en" in repo:
-            # many -> english
             return gen()
         else:
             src, tgt = ("en", "ru") if lang == "ru" else ("ru", "en")
         tgt_id = tok.convert_tokens_to_ids(tgt)
         return gen(tgt_token=tgt_id)
+
     except Exception as e:
         raise RuntimeError(f"Translate failed: {e}")
 

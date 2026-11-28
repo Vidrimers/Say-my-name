@@ -151,6 +151,7 @@ import version as app_version
 import gpu_info
 import mt_models
 import mt_translate
+import tr_langs
 
 DEFAULT_CONFIG = {
     "hotkey": "ctrl+alt+space",
@@ -355,6 +356,10 @@ def _transcribe(audio: bytes) -> str:
     if language == "auto":
         language = None
     segments, info = model.transcribe(bio, language=language, beam_size=5, vad_filter=True)
+    try:
+        mt_translate.set_source_language(getattr(info, "language", None) or None)
+    except Exception:
+        pass
     parts = [seg.text.strip() for seg in segments if seg.text.strip()]
     _emit("info", "log_lang", lang=info.language, pct=f"{info.language_probability:.0%}")
     return " ".join(parts).strip()
@@ -1309,6 +1314,132 @@ class ScrollFrame(ctk.CTkFrame):
         if not getattr(self, "_wheel_on", False):
             return
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+
+class SearchSelect:
+    """Filterable dropdown: click to open, type to filter, wheel scrolls list only."""
+
+    def __init__(self, master, options, on_pick, placeholder=""):
+        import tkinter as tk
+
+        self.master = master
+        self.options = list(options)
+        self.on_pick = on_pick
+        self.placeholder = placeholder
+        self._current = ("auto", placeholder)
+        self._map = []
+
+        self.frame = ctk.CTkFrame(master, fg_color="transparent")
+        self.entry = ctk.CTkEntry(
+            self.frame,
+            corner_radius=0,
+            fg_color=T["panel"],
+            border_color=T["line"],
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+            height=34,
+        )
+        self.entry.pack(fill="x")
+        self.entry.insert(0, placeholder)
+        self.entry.configure(text_color=T["muted"])
+
+        self.list = tk.Listbox(
+            self.frame,
+            height=7,
+            bg=T["panel"],
+            fg=T["text"],
+            selectbackground=T["red"],
+            selectforeground="#ffffff",
+            font=("Segoe UI", 11),
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=T["line"],
+        )
+        # scroll only the list, never settings
+        self.list.bind("<MouseWheel>", self._on_list_wheel, add="+")
+        self.list.bind("<Button-1>", self._choose)
+        self.entry.bind("<FocusIn>", self._on_focus)
+        self.entry.bind("<Button-1>", self._on_focus)
+        self.entry.bind("<KeyRelease>", lambda e: self._filter())
+        self.entry.bind("<Escape>", lambda e: self._hide_list())
+
+    def pack(self, **kw):
+        self.frame.pack(**kw)
+
+    def set_options(self, options):
+        self.options = list(options)
+        self._filter()
+
+    def set_value(self, code, label=None):
+        lbl = label
+        for c, l in self.options:
+            if c == code:
+                lbl = l
+                break
+        if lbl is None:
+            lbl = code
+        self._current = (code, lbl)
+        self.entry.configure(state="normal", text_color=T["text"])
+        self.entry.delete(0, "end")
+        self.entry.insert(0, lbl)
+        try:
+            self.on_pick(code, lbl)
+        except Exception:
+            pass
+
+    def get(self):
+        return self._current[0] if self._current else "auto"
+
+    def _on_focus(self, _e):
+        # clear current text so user can type to search
+        self.entry.configure(text_color=T["text"])
+        self.entry.delete(0, "end")
+        self._filter()
+
+    def _on_list_wheel(self, event):
+        # consume wheel so settings don't scroll
+        try:
+            self.list.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except Exception:
+            pass
+        return "break"
+
+    def _filter(self, *_):
+        q = tr_langs._fold(self.entry.get().strip())
+        if q == tr_langs._fold(self.placeholder):
+            q = ""
+        self.list.delete(0, "end")
+        self._map = []
+        for c, l in self.options:
+            hay = tr_langs.search_text(c, l)
+            if not q or q in hay:
+                self.list.insert("end", l)
+                self._map.append((c, l))
+        self._show_list()
+
+    def _show_list(self):
+        if not self.list.winfo_ismapped():
+            self.list.pack(fill="x", pady=(2, 0))
+
+    def _hide_list(self):
+        if self.list.winfo_ismapped():
+            self.list.pack_forget()
+
+    def _choose(self, _e):
+        sel = self.list.curselection()
+        if not sel:
+            return
+        code, lbl = self._map[sel[0]]
+        self._current = (code, lbl)
+        self.entry.configure(state="normal", text_color=T["text"])
+        self.entry.delete(0, "end")
+        self.entry.insert(0, lbl)
+        self._hide_list()
+        try:
+            self.on_pick(code, lbl)
+        except Exception:
+            pass
 
 
 class App(ctk.CTk):
@@ -2797,6 +2928,12 @@ class ProcessesWindow(ctk.CTkToplevel):
                 else CFG.get("tr_provider")
             )
             self.app.on_log("info", t("log_tr_model", name=name or "-"))
+            try:
+                lang = CFG.get("tr_lang_to", "auto")
+                lang_label = t("tr_lang_auto") if lang == "auto" else tr_langs.label_for(lang, lang)
+                self.app.on_log("info", t("log_tr_lang", lang=lang_label))
+            except Exception:
+                pass
         self._close()
 
     def _close(self) -> None:
@@ -3417,6 +3554,34 @@ class SettingsWindow(ctk.CTkToplevel):
             self.chk_tr_enable.select()
         self.chk_tr_enable.pack(anchor="w", padx=14, pady=(12, 4))
 
+        # --- target language (shared, searchable) ---
+        ctk.CTkLabel(
+            tr,
+            text=t("tr_lang_to"),
+            anchor="w",
+            font=ctk.CTkFont(family=DISPLAY, size=12, weight="bold"),
+            text_color=T["muted"],
+        ).pack(fill="x", padx=14, pady=(10, 2))
+
+        def _pick_lang(code, _lbl=None):
+            self._tr_lang_code = code
+
+        self._tr_lang_code = CFG.get("tr_lang_to", "auto")
+        opts = [("auto", t("tr_lang_auto"))] + tr_langs.languages_for(CFG.get("tr_local_model", ""))
+        self.sel_tr_lang = SearchSelect(
+            tr,
+            opts,
+            _pick_lang,
+            placeholder=t("tr_search_lang"),
+        )
+        self.sel_tr_lang.pack(fill="x", padx=14, pady=(0, 8))
+        cur = self._tr_lang_code
+        if cur and cur != "auto":
+            label = tr_langs.label_for(cur, cur)
+        else:
+            label = t("tr_lang_auto")
+        self.sel_tr_lang.set_value(cur, label)
+
         # show install hint only when torch is missing
         try:
             import torch  # noqa: F401
@@ -3823,31 +3988,7 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.lbl_tr_test.pack(side="left", padx=10)
 
-        ctk.CTkLabel(
-            box,
-            text=t("tr_lang_to"),
-            anchor="w",
-            font=ctk.CTkFont(family=BODY, size=12),
-            text_color=T["muted"],
-        ).pack(fill="x", padx=14, pady=(6, 2))
-        self.cmb_tr_lang = ctk.CTkOptionMenu(
-            box,
-            values=[t("tr_lang_auto"), "EN", "RU"],
-            width=160,
-            corner_radius=0,
-            fg_color=T["panel"],
-            button_color=T["line"],
-            text_color=T["text"],
-            font=ctk.CTkFont(family=BODY, size=12),
-        )
-        lang = CFG.get("tr_lang_to", "auto")
-        if lang == "en":
-            self.cmb_tr_lang.set("EN")
-        elif lang == "ru":
-            self.cmb_tr_lang.set("RU")
-        else:
-            self.cmb_tr_lang.set(t("tr_lang_auto"))
-        self.cmb_tr_lang.pack(anchor="w", padx=14, pady=(0, 8))
+
 
 
         self._tr_url_visible()
@@ -3905,13 +4046,11 @@ class SettingsWindow(ctk.CTkToplevel):
         threading.Thread(target=worker, daemon=True).start()
 
     def _tr_cfg_snapshot(self) -> dict:
-        lang = self.cmb_tr_lang.get()
-        if lang == "EN":
-            lang_v = "en"
-        elif lang == "RU":
-            lang_v = "ru"
-        else:
-            lang_v = "auto"
+        lang_v = "auto"
+        try:
+            lang_v = self.sel_tr_lang.get() or "auto"
+        except Exception:
+            lang_v = getattr(self, "_tr_lang_code", "auto")
         return {
             "tr_enable": True,
             "tr_mode": "api",
@@ -4110,6 +4249,15 @@ class SettingsWindow(ctk.CTkToplevel):
 
     def _on_tr_model(self, model_id: str) -> None:
         self._refresh_tr_model(model_id)
+        # language list depends on model capabilities
+        try:
+            opts = [("(auto)", t("tr_lang_auto"))] + tr_langs.languages_for(model_id)
+            self.sel_tr_lang.set_options(opts)
+            cur = getattr(self, "_tr_lang_code", "auto")
+            label = t("tr_lang_auto") if cur == "auto" else tr_langs.label_for(cur, cur)
+            self.sel_tr_lang.set_value(cur, label)
+        except Exception:
+            pass
 
     def _refresh_tr_model(self, model_id: str) -> None:
         m = mt_models.get(model_id)
@@ -4767,8 +4915,9 @@ class SettingsWindow(ctk.CTkToplevel):
                 CFG["tr_api_key"] = snap["tr_api_key"]
                 CFG["tr_base_url"] = snap.get("tr_base_url", "")
                 CFG["tr_model"] = snap.get("tr_model", "")
-                CFG["tr_lang_to"] = snap["tr_lang_to"]
                 CFG["tr_provider"] = snap["tr_provider"]
+            # language is shared by api and local
+            CFG["tr_lang_to"] = self.sel_tr_lang.get() or "auto"
             if hasattr(self, "chk_tr_hotkey_only"):
                 CFG["tr_hotkey_only"] = bool(self.chk_tr_hotkey_only.get())
                 # tr_hotkey itself is already in CFG (set during capture)
