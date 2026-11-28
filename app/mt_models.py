@@ -57,17 +57,22 @@ def hf_cache_dir() -> Path:
 
 
 def is_downloaded(model_id: str) -> bool:
-    m = next((x for x in MT_MODELS if x["id"] == model_id), None)
+    """True only when real model weights exist (not just cache folder)."""
+    m = get(model_id)
     if not m:
         return False
     name = m["repo"].replace("/", "--")
     d = hf_cache_dir() / f"models--{name}"
-    if not d.is_dir():
-        return False
     snap = d / "snapshots"
     if not snap.is_dir():
         return False
-    return True
+    for rev in snap.iterdir():
+        if not rev.is_dir():
+            continue
+        for f in ("model.safetensors", "pytorch_model.bin", "tf_model.h5", "rust_model.ot", "model.bin"):
+            if (rev / f).exists() and (rev / f).stat().st_size > 0:
+                return True
+    return False
 
 
 def get(model_id: str) -> dict | None:
@@ -75,22 +80,35 @@ def get(model_id: str) -> dict | None:
 
 
 def delete_model(model_id: str) -> None:
-    """Remove downloaded MT model from HF cache."""
+    """Remove downloaded MT model from HF cache. Raises if leftovers remain."""
+    import shutil
+    import time
+
     m = get(model_id)
     if not m:
         return
     name = m["repo"].replace("/", "--")
     d = hf_cache_dir() / f"models--{name}"
-    if d.exists():
-        import shutil
-
+    if not d.exists():
+        return
+    for _ in range(5):
         shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            return
+        time.sleep(0.3)
+    if d.exists():
+        raise RuntimeError("locked")
 
 
 def folder_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    blobs = path / "blobs"
+    if blobs.is_dir():
+        return sum(f.stat().st_size for f in blobs.rglob("*") if f.is_file())
+    snap = path / "snapshots"
+    root_scan = snap if snap.is_dir() else path
+    return sum(f.stat().st_size for f in root_scan.rglob("*") if f.is_file())
 
 
 def human_size(n: int) -> str:
@@ -104,8 +122,30 @@ def human_size(n: int) -> str:
 
 
 def model_size_label(model_id: str) -> str:
+    """Size of the actual weights file used for inference (not whole cache)."""
     m = get(model_id)
     if not m:
         return ""
     name = m["repo"].replace("/", "--")
-    return human_size(folder_size_bytes(hf_cache_dir() / f"models--{name}"))
+    snap = hf_cache_dir() / f"models--{name}" / "snapshots"
+    if not snap.is_dir():
+        return human_size(0)
+    best = 0
+    for rev in snap.iterdir():
+        if not rev.is_dir():
+            continue
+        for f in ("model.safetensors", "pytorch_model.bin", "tf_model.h5", "model.bin"):
+            fp = rev / f
+            if fp.exists():
+                best = max(best, fp.stat().st_size)
+    return human_size(best) if best else human_size(folder_size_bytes(hf_cache_dir() / f"models--{name}"))
+
+
+def has_cache(model_id: str) -> bool:
+    """True if any cache folder exists (even partial download)."""
+    m = get(model_id)
+    if not m:
+        return False
+    name = m["repo"].replace("/", "--")
+    d = hf_cache_dir() / f"models--{name}"
+    return d.is_dir()

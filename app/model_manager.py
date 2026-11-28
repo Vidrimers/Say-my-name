@@ -69,6 +69,16 @@ _download_lock = threading.Lock()
 _active: dict[str, bool] = {}
 
 
+_cancel_flags: dict[str, threading.Event] = {}
+
+
+def cancel_download(size: str) -> None:
+    """Request stop of an in-progress download."""
+    ev = _cancel_flags.get(size)
+    if ev:
+        ev.set()
+
+
 def download_model(
     size: str,
     on_progress: Callable[[int], None] | None = None,
@@ -84,6 +94,9 @@ def download_model(
             return False
         _active[size] = True
 
+    cancel = threading.Event()
+    _cancel_flags[size] = cancel
+
     def _worker() -> None:
         try:
             from huggingface_hub import snapshot_download
@@ -94,6 +107,8 @@ def download_model(
 
             class Progress(tqdm):
                 def update(self, n=1):
+                    if cancel.is_set():
+                        raise KeyboardInterrupt("cancelled")
                     r = super().update(n)
                     if on_progress and getattr(self, "total", None):
                         pct = min(100, max(0, int(self.n * 100 / self.total)))
@@ -103,34 +118,61 @@ def download_model(
                     return r
 
             snapshot_download(repo_id=rid, tqdm_class=Progress)
-            if on_progress:
-                on_progress(100)
+            if cancel.is_set():
+                if on_done:
+                    on_done(False, "stopped")
+            else:
+                if on_progress:
+                    on_progress(100)
+                if on_done:
+                    on_done(True, None)
+        except KeyboardInterrupt:
             if on_done:
-                on_done(True, None)
+                on_done(False, "stopped")
         except Exception as e:  # noqa: BLE001
-            if on_done:
-                on_done(False, str(e))
+            if cancel.is_set():
+                if on_done:
+                    on_done(False, "stopped")
+            else:
+                if on_done:
+                    on_done(False, str(e))
         finally:
             with _download_lock:
                 _active[size] = False
+            _cancel_flags.pop(size, None)
 
     threading.Thread(target=_worker, daemon=True).start()
     return True
 
 
 def delete_model(size: str) -> None:
-    """Remove downloaded faster-whisper model from HF cache."""
-    d = model_dir(size)
-    if d.exists():
-        import shutil
+    """Remove downloaded faster-whisper model from HF cache. Raises if leftovers."""
+    import shutil
+    import time
 
+    d = model_dir(size)
+    if not d.exists():
+        return
+    for _ in range(5):
         shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            return
+        time.sleep(0.3)
+    if d.exists():
+        raise RuntimeError("locked")
 
 
 def folder_size_bytes(path: Path) -> int:
+    """Count unique file content — prefer blobs/ to avoid HF double-counting."""
     if not path.exists():
         return 0
-    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    blobs = path / "blobs"
+    if blobs.is_dir():
+        return sum(f.stat().st_size for f in blobs.rglob("*") if f.is_file())
+    # fallback: snapshots only (skip blobs to avoid double count)
+    snap = path / "snapshots"
+    root_scan = snap if snap.is_dir() else path
+    return sum(f.stat().st_size for f in root_scan.rglob("*") if f.is_file())
 
 
 def human_size(n: int) -> str:
@@ -145,3 +187,8 @@ def human_size(n: int) -> str:
 
 def model_size_label(size: str) -> str:
     return human_size(folder_size_bytes(model_dir(size)))
+
+
+def has_cache(size: str) -> bool:
+    d = model_dir(size)
+    return d.is_dir()

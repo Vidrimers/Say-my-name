@@ -177,6 +177,8 @@ DEFAULT_CONFIG = {
     "tr_model": "",
     "tr_lang_to": "auto",
     "tr_keep_model": False,
+    "tr_hotkey_only": False,
+    "tr_hotkey": "",
     "tr_local_model": "opus-mt-en-ru",
     "tr_device": "auto",
     "win_main": None,
@@ -224,6 +226,7 @@ _state = {
     "model_name_loaded": None,
     "stop_requested": False,
     "held_prekey": None,
+    "want_translate": False,
 }
 
 
@@ -380,9 +383,9 @@ def _stop_and_process() -> None:
     if not _state["recording"]:
         return
     _state["recording"] = False
-    t = _state["thread"]
-    if t:
-        t.join(timeout=3)
+    rec_thread = _state["thread"]
+    if rec_thread:
+        rec_thread.join(timeout=3)
     n = len(_state["frames"])
     _emit("info", "log_stopped", n=n)
     _state["busy"] = True
@@ -397,11 +400,18 @@ def _stop_and_process() -> None:
         if not text:
             _emit("warn", "log_empty")
             return
-        if CFG.get("tr_enable"):
+        do_tr = CFG.get("tr_enable") and (
+            not CFG.get("tr_hotkey_only") or _state.get("want_translate")
+        )
+        if do_tr:
+            src_text = text
+            _emit("text", src_text)  # original
+            _journal_append(src_text)
             try:
                 _emit("info", "log_translating")
-                text = mt_translate.translate(text, CFG)
-                _emit("text", text)
+                text = mt_translate.translate(src_text, CFG)
+                _emit("text", f"[{t('tr_tag')}] {text}")
+                _journal_append(f"[{t('tr_tag')}] {text}")
             except Exception as e:
                 err = str(e)
                 if "NO_TORCH" in err:
@@ -410,10 +420,12 @@ def _stop_and_process() -> None:
                     _emit("error", "log_tr_no_model")
                 else:
                     _emit("error", "log_tr_fail", err=err)
-        _emit("text", text)
+        else:
+            _emit("text", text)
+            _journal_append(text)
         _paste_text(text)
-        _journal_append(text)
         _release_prekey()
+        _state["want_translate"] = False
         _emit("ok", "log_pasted", dt=dt)
     except Exception as e:
         _emit("error", "log_err", err=str(e))
@@ -429,6 +441,9 @@ def _stop_and_process() -> None:
 
 
 def on_hotkey() -> None:
+    # main hotkey: translate only if not "hotkey-only" mode
+    if CFG.get("tr_hotkey_only"):
+        _state["want_translate"] = False
     toggle_record()
 
 
@@ -721,6 +736,11 @@ def register_hotkey(hotkey: str, mode: str | None = None) -> None:
         _register_hold(hotkey)
     else:
         keyboard.add_hotkey(hotkey, on_hotkey, suppress=False)
+    # main hotkey hooks wipe all — restore translation hotkey
+    try:
+        _register_tr_hotkey()
+    except Exception:
+        pass
 
 
 def _norm_key(name: str) -> str:
@@ -792,6 +812,79 @@ def _register_hold(hotkey: str) -> None:
                 _emit("info", "log_hold_release")
 
     keyboard.hook(on_event)
+
+
+def _register_tr_hotkey() -> None:
+    """Translation hotkey — respects main hotkey mode (toggle / hold)."""
+    hk = (CFG.get("tr_hotkey") or "").strip()
+    if not hk or not CFG.get("tr_hotkey_only"):
+        return
+
+    # remove previous translation-hotkey handlers only (not main)
+    try:
+        keyboard.remove_hotkey(hk)
+    except Exception:
+        pass
+
+    mode = CFG.get("hotkey_mode", "toggle")
+
+    def _start_tr() -> None:
+        _state["want_translate"] = True
+        if _state["busy"]:
+            _emit("warn", "log_busy")
+            return
+        if not _state["recording"]:
+            _start_recording()
+
+    def _toggle_tr() -> None:
+        _state["want_translate"] = True
+        if _state["busy"]:
+            _emit("warn", "log_busy")
+            return
+        if _state["recording"]:
+            _stop_and_process()
+        else:
+            _start_recording()
+
+    def _on_release_stop(event) -> None:
+        key = _norm_key(getattr(event, "name", "") or "")
+        if key == hk.split("+")[-1] and _state["recording"]:
+            _state["stop_requested"] = True
+
+    try:
+        if mode == "hold":
+            trigger = hk.split("+")[-1]
+
+            def on_press(event) -> None:
+                key = _norm_key(getattr(event, "name", "") or "")
+                if key != trigger:
+                    return
+                try:
+                    parts = [x.strip().lower() for x in hk.split("+")]
+                    mods_ok = (
+                        all(keyboard.is_pressed(m) for m in parts[:-1])
+                        if parts[:-1]
+                        else True
+                    )
+                except Exception:
+                    mods_ok = True
+                if mods_ok:
+                    _start_tr()
+
+            keyboard.on_press(on_press)
+            keyboard.on_release(_on_release_stop)
+        else:
+            keyboard.add_hotkey(hk, _toggle_tr, suppress=False, trigger_on_release=False)
+        dbg = APP_DIR / "hold_debug.log"
+        with dbg.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} tr_hotkey registered: {hk} mode={mode}\n")
+    except Exception as e:
+        try:
+            dbg = APP_DIR / "hold_debug.log"
+            with dbg.open("a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} tr_hotkey FAIL {hk}: {e}\n")
+        except Exception:
+            pass
 
 
 def _poll_hold_stop() -> None:
@@ -1025,6 +1118,7 @@ class CompactWindow:
             save_config(CFG)
             try:
                 register_hotkey(CFG.get("hotkey", "ctrl+space"), m)
+                _register_tr_hotkey()
             except Exception:
                 pass
             self.app.on_log("info", t("log_hotkey_mode", mode=t("mode_toggle") if m == "toggle" else t("mode_hold")))
@@ -1288,6 +1382,7 @@ class App(ctk.CTk):
 
         try:
             register_hotkey(CFG.get("hotkey", "ctrl+alt+space"), CFG.get("hotkey_mode", "toggle"))
+            _register_tr_hotkey()
         except Exception as e:
             self.on_log("error", t("log_hotkey_fail", err=str(e)))
 
@@ -1373,19 +1468,34 @@ class App(ctk.CTk):
             text_color=T["muted"],
             font=ctk.CTkFont(family=BODY, size=11),
             anchor="w",
+            wraplength=380,
+            justify="left",
         )
         self.status_sub.pack(fill="x", pady=(2, 0))
+        self.status_tr_line = ctk.CTkLabel(
+            col,
+            text="",
+            text_color=T["muted"],
+            font=ctk.CTkFont(family=BODY, size=11),
+            anchor="w",
+            wraplength=380,
+            justify="left",
+        )
+        # second line — shown only when translation applies
+        self.status_tr_line.pack(fill="x", pady=(2, 0))
 
     def _idle_hint(self) -> str:
-        model = CFG.get("model", "")
+        return t(
+            "status_idle_hint",
+            hotkey=CFG.get("hotkey", ""),
+            lang=CFG.get("language", ""),
+            model=CFG.get("model", ""),
+        )
+
+    def _translation_line(self) -> str:
+        """Second status line when translation is relevant."""
         if not CFG.get("tr_enable"):
-            return t(
-                "status_idle_hint",
-                hotkey=CFG.get("hotkey", ""),
-                lang=CFG.get("language", ""),
-                model=model,
-            )
-        # translation active — show what translates
+            return ""
         mode = CFG.get("tr_mode", "api")
         if mode == "local":
             tr = CFG.get("tr_local_model", "")
@@ -1393,12 +1503,16 @@ class App(ctk.CTk):
             prov = CFG.get("tr_provider", "deepl")
             m = CFG.get("tr_model", "")
             tr = f"{prov}:{m}" if m else prov
-        return t(
-            "status_idle_hint_tr",
-            hotkey=CFG.get("hotkey", ""),
-            model=model,
-            tr=tr,
-        )
+        tr_hk = CFG.get("tr_hotkey", "")
+        if CFG.get("tr_hotkey_only") and tr_hk:
+            return t("status_idle_hint_hk", hk=tr_hk) + "  ·  " + t("tr_line", tr=tr)
+        return t("tr_line", tr=tr)
+
+    def _refresh_tr_line(self) -> None:
+        try:
+            self.status_tr_line.configure(text=self._translation_line())
+        except Exception:
+            pass
 
     def _build_controls(self) -> None:
         # primary record: full-width console button
@@ -1887,9 +2001,18 @@ class App(ctk.CTk):
     def set_status(self, mode: str) -> None:
         self._status_mode = mode
         if mode == "rec":
+            will_tr = bool(_state.get("want_translate")) or (
+                CFG.get("tr_enable") and not CFG.get("tr_hotkey_only")
+            )
             self.status_dot.configure(fg_color=T["red"])
-            self.status_title.configure(text=t("status_rec"), text_color=T["red"])
-            self.status_sub.configure(text=t("status_rec_hint"), text_color=T["muted"])
+            if will_tr:
+                self.status_title.configure(text=t("status_rec_tr"), text_color=T["red"])
+                self.status_sub.configure(text=t("status_rec_hint_tr"), text_color=T["muted"])
+                self.status_tr_line.configure(text=self._translation_line())
+            else:
+                self.status_title.configure(text=t("status_rec"), text_color=T["red"])
+                self.status_sub.configure(text=t("status_rec_hint"), text_color=T["muted"])
+                self.status_tr_line.configure(text="")
             self.btn_rec.configure(
                 text=t("btn_stop"),
                 fg_color="#B51E24",
@@ -1900,6 +2023,10 @@ class App(ctk.CTk):
             self.status_dot.configure(fg_color=T["amber"])
             self.status_title.configure(text=t("status_busy"), text_color=T["amber"])
             self.status_sub.configure(text=t("status_busy_hint"), text_color=T["muted"])
+            try:
+                self.status_tr_line.configure(text=self._translation_line())
+            except Exception:
+                pass
             self.btn_rec.configure(
                 text=t("btn_wait"), state="disabled", fg_color=T["faint"], hover_color=T["faint"]
             )
@@ -1907,6 +2034,7 @@ class App(ctk.CTk):
             self.status_dot.configure(fg_color=T["red_dim"])
             self.status_title.configure(text=t("status_ready"), text_color=T["text"])
             self.status_sub.configure(text=self._idle_hint(), text_color=T["muted"])
+            self._refresh_tr_line()
             self.btn_rec.configure(
                 text=t("btn_record"),
                 state="normal",
@@ -1945,6 +2073,7 @@ class App(ctk.CTk):
             pass
         self.btn_settings.configure(text=t("btn_settings"))
         self.btn_compact.configure(text=t("btn_compact"))
+        self._refresh_tr_line()
         self.set_status(self._status_mode)
 
     # ---- compact ----
@@ -2732,6 +2861,8 @@ class SettingsWindow(ctk.CTkToplevel):
         self._hk_hook = None
         self._pending_hotkey = CFG.get("hotkey", "ctrl+alt+space")
         self._dl_size = None
+        self._tr_dl_mid = None
+        self._tr_cancel = None
 
         self._build()
         self._refresh_model_status()
@@ -3318,6 +3449,48 @@ class SettingsWindow(ctk.CTkToplevel):
                 command=self._install_torch,
             ).pack(side="right", padx=(8, 0))
 
+        # --- translation-only-via-hotkey ---
+        self.chk_tr_hotkey_only = ctk.CTkCheckBox(
+            tr,
+            text=t("tr_hotkey_only"),
+            corner_radius=0,
+            fg_color=T["red"],
+            hover_color="#D92222",
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+            command=self._sync_tr_hotkey_only,
+        )
+        if CFG.get("tr_hotkey_only"):
+            self.chk_tr_hotkey_only.select()
+        self.chk_tr_hotkey_only.pack(anchor="w", padx=14, pady=(8, 4))
+
+        hk_row = ctk.CTkFrame(tr, fg_color="transparent")
+        hk_row.pack(fill="x", padx=14, pady=(0, 2))
+        self.btn_tr_hotkey = ctk.CTkButton(
+            hk_row,
+            text=self._tr_hk_label(),
+            height=32,
+            corner_radius=0,
+            fg_color=T["panel"],
+            hover_color="#243038",
+            border_width=1,
+            border_color=T["line"],
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+            command=self._capture_tr_hotkey,
+        )
+        self.btn_tr_hotkey.pack(side="left", fill="x", expand=True)
+
+        self.lbl_tr_hk_warn = ctk.CTkLabel(
+            tr,
+            text=t("tr_hotkey_missing"),
+            text_color=T["amber"],
+            font=ctk.CTkFont(family=BODY, size=10),
+            wraplength=360,
+            justify="left",
+        )
+        self._sync_tr_hotkey_only()
+
         ctk.CTkLabel(
             tr,
             text=t("tr_provider"),
@@ -3871,6 +4044,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self._tr_dev = ctk.StringVar(value=CFG.get("tr_device", "cpu"))
         d_row = ctk.CTkFrame(box, fg_color="transparent")
         d_row.pack(fill="x", padx=14, pady=(0, 10))
+        self._tr_dev_row = d_row
         gpu_lbl = f'{t("device_gpu")} · {gpu_info.gpu_name() or "NVIDIA"}'
         cpu_lbl = f'{t("device_cpu")} · {gpu_info.cpu_name()}'
         for val, lbl in (("gpu", gpu_lbl), ("cpu", cpu_lbl)):
@@ -3881,8 +4055,34 @@ class SettingsWindow(ctk.CTkToplevel):
                 value=val,
                 font=ctk.CTkFont(family=BODY, size=12),
                 fg_color=T["red"],
+                command=self._sync_tr_cuda_warn,
             )
             r.pack(anchor="w", pady=1)
+
+        cuda_row = ctk.CTkFrame(box, fg_color="transparent")
+        self._cuda_row = cuda_row
+        self.lbl_tr_cuda = ctk.CTkLabel(
+            cuda_row,
+            text="",
+            text_color=T["amber"],
+            font=ctk.CTkFont(family=BODY, size=10),
+            wraplength=250,
+            justify="left",
+            anchor="w",
+        )
+        self.btn_tr_cuda = ctk.CTkButton(
+            cuda_row,
+            text=t("tr_reinstall_cuda"),
+            width=130,
+            height=26,
+            corner_radius=0,
+            fg_color=T["red"],
+            hover_color="#D92222",
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(family=BODY, size=11),
+            command=self._install_torch,
+        )
+        self._sync_tr_cuda_warn()
 
         # keep-in-memory — local MT only
         self.chk_tr_keep = ctk.CTkCheckBox(
@@ -3918,33 +4118,59 @@ class SettingsWindow(ctk.CTkToplevel):
         lang = i18n.get_lang()
         self.lbl_tr_desc.configure(text=m.get(lang) or m.get("en", ""))
         ok = mt_models.is_downloaded(model_id)
-        if ok:
+        downloading = self._tr_dl_mid is not None
+
+        self.btn_tr_dl.pack_forget()
+        self.btn_tr_del.pack_forget()
+
+        if downloading:
+            self.btn_tr_dl.configure(state="normal", text=t("set_stop"))
+            self.btn_tr_dl.pack(side="right", padx=(6, 0))
+        elif ok:
             try:
                 sz = mt_models.model_size_label(model_id)
                 state_txt = f"✓ {t('set_model_dl')} · {sz}"
             except Exception:
                 state_txt = f"✓ {t('set_model_dl')}"
             self.lbl_tr_state.configure(text=state_txt, text_color=T["muted"])
-            self.btn_tr_dl.pack_forget()
-            if not self.btn_tr_del.winfo_ismapped():
-                self.btn_tr_del.pack(side="right", padx=(0, 6))
+            self.btn_tr_del.pack(side="right", padx=(0, 6))
         else:
-            self.btn_tr_del.pack_forget()
+            leftover = mt_models.has_cache(model_id)
+            self.btn_tr_dl.configure(
+                state="normal",
+                text=t("set_resume") if leftover else t("set_download"),
+            )
+            self.btn_tr_dl.pack(side="right", padx=(6, 0))
+            if leftover:
+                self.btn_tr_del.pack(side="right", padx=(0, 6))
             self.lbl_tr_state.configure(
                 text=f"✗ {t('set_model_not_dl')} (~{m['gb']} GB)",
                 text_color=T["amber"],
             )
-            if not self.btn_tr_dl.winfo_ismapped():
-                self.btn_tr_dl.pack(side="right", padx=(6, 0))
 
     def _delete_tr_model(self) -> None:
         mid = self.cmb_tr_model.get()
+        # stop active download first so files are not locked
+        if self._tr_cancel is not None:
+            self._tr_cancel.set()
+            self._tr_dl_mid = None
+            self._tr_cancel = None
+            time.sleep(0.4)
         try:
             mt_models.delete_model(mid)
-            self._refresh_tr_model(mid)
-            self.app.on_log("info", f"{t('set_delete')}: {mid}")
         except Exception as e:
-            self.app.on_log("error", str(e))
+            err = str(e)
+            if "locked" in err:
+                self.app.on_log("error", "🔒 " + t("delete_locked"))
+            else:
+                self.app.on_log("error", err)
+            self._refresh_tr_model(mid)
+            return
+        self._tr_dl_mid = None
+        self._tr_cancel = None
+        self.pbar_tr.set(0)
+        self._refresh_tr_model(mid)
+        self.app.on_log("info", f"{t('set_delete')}: {mid}")
 
     def _open_tr_folder(self) -> None:
         path = mt_models.hf_cache_dir()
@@ -3956,26 +4182,73 @@ class SettingsWindow(ctk.CTkToplevel):
 
     def _download_tr_model(self) -> None:
         mid = self.cmb_tr_model.get()
+        # second click = stop
+        if self._tr_dl_mid and self._tr_cancel is not None:
+            self._tr_cancel.set()
+            self._tr_dl_mid = None
+            self._tr_cancel = None
+            self.pbar_tr.set(0)
+            self.lbl_tr_state.configure(text=t("set_stopped"), text_color=T["muted"])
+            self._refresh_tr_model(mid)
+            return
         m = mt_models.get(mid)
         if not m:
             return
-        self.btn_tr_dl.configure(state="disabled")
+        self._tr_dl_mid = mid
+        self.pbar_tr.set(0)
         self.lbl_tr_state.configure(text=t("set_downloading", pct=0), text_color=T["amber"])
+        self._refresh_tr_model(mid)
+
+        cancel = threading.Event()
+        self._tr_cancel = cancel
+
+        def on_progress(pct: int) -> None:
+            try:
+                self.after(0, self.pbar_tr.set, pct / 100.0)
+                self.after(0, lambda: self.lbl_tr_state.configure(
+                    text=t("set_downloading", pct=pct), text_color=T["amber"]
+                ))
+            except Exception:
+                pass
 
         def worker() -> None:
             try:
                 from huggingface_hub import snapshot_download
+                from tqdm import tqdm
 
-                snapshot_download(m["repo"])
-                ok, err = True, None
+                last = {"pct": -1}
+
+                class Progress(tqdm):
+                    def update(self, n=1):
+                        if cancel.is_set():
+                            raise KeyboardInterrupt("cancelled")
+                        r = super().update(n)
+                        if getattr(self, "total", None):
+                            pct = min(100, max(0, int(self.n * 100 / self.total)))
+                            if pct != last["pct"]:
+                                last["pct"] = pct
+                                on_progress(pct)
+                        return r
+
+                snapshot_download(m["repo"], tqdm_class=Progress)
+                ok, err = (False, "stopped") if cancel.is_set() else (True, None)
+            except KeyboardInterrupt:
+                ok, err = False, "stopped"
             except Exception as e:
-                ok, err = False, str(e)
+                ok, err = False, ("stopped" if cancel.is_set() else str(e))
 
             def done() -> None:
+                self._tr_dl_mid = None
+                self._tr_cancel = None
                 self._refresh_tr_model(mid)
                 if ok:
                     self.lbl_tr_state.configure(
                         text=t("set_download_done"), text_color=T["muted"]
+                    )
+                    self.pbar_tr.set(1)
+                elif err == "stopped":
+                    self.lbl_tr_state.configure(
+                        text=t("set_stopped"), text_color=T["muted"]
                     )
                 else:
                     self.lbl_tr_state.configure(
@@ -4025,6 +4298,26 @@ class SettingsWindow(ctk.CTkToplevel):
                 wdg.configure(state=state)
             except Exception:
                 pass
+        # hotkey-only controls also live on accordion body
+        for wdg in (
+            getattr(self, "chk_tr_hotkey_only", None),
+            getattr(self, "btn_tr_hotkey", None),
+        ):
+            if wdg is not None:
+                try:
+                    wdg.configure(state=state)
+                except Exception:
+                    pass
+        if not on:
+            try:
+                self.lbl_tr_hk_warn.pack_forget()
+            except Exception:
+                pass
+        else:
+            try:
+                self._sync_tr_hotkey_only()
+            except Exception:
+                pass
 
         def walk(widget):
             for c in widget.winfo_children():
@@ -4055,19 +4348,130 @@ class SettingsWindow(ctk.CTkToplevel):
                 pass
 
     def _install_torch(self) -> None:
-        """Launch install_torch.bat next to the app root."""
+        """Launch install_torch.bat and close the app (restart needed after)."""
         try:
             bat = APP_DIR.parent / "install_torch.bat"
-            if bat.exists():
-                subprocess.Popen(
-                    ["cmd", "/c", str(bat)],
-                    cwd=str(APP_DIR.parent),
-                    creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
-                )
-            else:
+            if not bat.exists():
                 self.app.on_log("error", "install_torch.bat not found")
+                return
+            subprocess.Popen(
+                ["cmd", "/c", str(bat)],
+                cwd=str(APP_DIR.parent),
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+            # torch must be reloaded — close app so user can restart after install
+            self.app.on_log("info", t("tr_reinstall_closing") if "tr_reinstall_closing" in __import__("i18n").STRINGS.get(__import__("i18n").get_lang(), {}) else "Reinstall started — the app will close. Restart it after install.")
+            self.after(800, lambda: setattr(self.app, "_really_quit", True) or self.app.on_close())
         except Exception as e:
             self.app.on_log("error", str(e))
+
+    def _tr_hk_label(self) -> str:
+        hk = CFG.get("tr_hotkey", "")
+        if hk:
+            return f"{t('tr_hotkey')}: {hk}"
+        return t("tr_hotkey")
+
+    def _sync_tr_hotkey_only(self) -> None:
+        on = True
+        try:
+            on = bool(self.chk_tr_hotkey_only.get())
+        except Exception:
+            on = True
+        if on:
+            try:
+                _register_tr_hotkey()
+            except Exception:
+                pass
+        missing = on and not CFG.get("tr_hotkey")
+        try:
+            self.btn_tr_hotkey.configure(
+                state="normal" if on else "disabled",
+                fg_color=T["panel"] if on else T["bg"],
+            )
+        except Exception:
+            pass
+        try:
+            if missing:
+                if not self.lbl_tr_hk_warn.winfo_ismapped():
+                    self.lbl_tr_hk_warn.pack(fill="x", padx=14, pady=(2, 4))
+            else:
+                self.lbl_tr_hk_warn.pack_forget()
+        except Exception:
+            pass
+
+    def _capture_tr_hotkey(self) -> None:
+        if getattr(self, "_tr_hk_capturing", False):
+            return
+        self._tr_hk_capturing = True
+        self.btn_tr_hotkey.configure(text=t("set_hotkey_capture"), fg_color=T["red"])
+
+        import keyboard as kb
+
+        pressed = set()
+
+        def on_press(e):
+            name = _norm_key(e.name)
+            if name == "esc":
+                self._tr_hk_capturing = False
+                self.btn_tr_hotkey.configure(text=self._tr_hk_label(), fg_color=T["panel"])
+                try:
+                    kb.unhook(hook)
+                except Exception:
+                    pass
+                return
+            pressed.add(name)
+            mods = {"ctrl", "alt", "shift", "windows"}
+            if name in mods:
+                return
+            combo = "+".join(sorted(pressed)) if len(pressed) > 1 else name
+            CFG["tr_hotkey"] = combo
+            self._tr_hk_capturing = False
+            self.btn_tr_hotkey.configure(text=self._tr_hk_label(), fg_color=T["panel"])
+            try:
+                kb.unhook(hook)
+            except Exception:
+                pass
+            self._sync_tr_hotkey_only()
+            self.app.on_log("info", f"{t('tr_hotkey')}: {combo}")
+            # re-register hotkeys
+            try:
+                register_hotkey(CFG.get("hotkey", "ctrl+alt+space"), CFG.get("hotkey_mode", "toggle"))
+                _register_tr_hotkey()
+            except Exception:
+                pass
+
+        hook = kb.on_press(on_press)
+
+    def _sync_tr_cuda_warn(self) -> None:
+        try:
+            want_gpu = self._tr_dev.get() == "gpu"
+        except Exception:
+            want_gpu = False
+        has_cuda = False
+        try:
+            import torch
+
+            has_cuda = bool(torch.cuda.is_available())
+        except Exception:
+            has_cuda = False
+        show = want_gpu and not has_cuda
+        try:
+            if show:
+                self.lbl_tr_cuda.configure(text=t("tr_gpu_no_cuda"))
+                # fixed position: right after device radios
+                self._cuda_row.pack(
+                    fill="x",
+                    padx=14,
+                    pady=(2, 6),
+                    after=self._tr_dev_row,
+                )
+                if not self.lbl_tr_cuda.winfo_ismapped():
+                    self.lbl_tr_cuda.pack(side="left", fill="x", expand=True)
+                    self.btn_tr_cuda.pack(side="right", padx=(8, 0))
+            else:
+                self._cuda_row.pack_forget()
+        except Exception:
+            pass
 
     def _hk_label(self) -> str:
         if self._capturing_hotkey:
@@ -4195,54 +4599,75 @@ class SettingsWindow(ctk.CTkToplevel):
     def _refresh_model_status(self, size: str | None = None) -> None:
         size = size or self.cmb_model.get()
         ok = mm.is_downloaded(size)
-        color = T["muted"] if ok else T["amber"]
+        downloading = self._dl_size is not None
+
         if ok:
             try:
                 size_txt = mm.model_size_label(size)
                 label = f"✓ {t('set_model_dl')} · {size_txt}"
             except Exception:
                 label = f"✓ {t('set_model_dl')}"
+            color = T["muted"]
         else:
             label = f"✗ {t('set_model_not_dl')}"
+            color = T["amber"]
         self.lbl_model_state.configure(text=label, text_color=color)
-        if ok:
-            self.btn_dl.pack_forget()
-            self.btn_del_model.pack(side="right", padx=(0, 6))
-            # keep progress bar in place (under status row), just full
-            try:
-                self.pbar.pack(fill="x", padx=14, pady=(4, 2), after=self.d_row)
-                self.pbar.set(1)
-                self.lbl_dl.pack(fill="x", padx=14, pady=(0, 4), after=self.pbar)
-                self.lbl_dl.configure(text="")
-            except Exception:
-                pass
-        else:
-            self.btn_del_model.pack_forget()
+
+        # always re-pack the action row so buttons never stick
+        self.btn_dl.pack_forget()
+        self.btn_del_model.pack_forget()
+        self.pbar.pack_forget()
+        self.lbl_dl.pack_forget()
+
+        if downloading:
+            self.btn_dl.configure(state="normal", text=t("set_stop"))
             self.btn_dl.pack(side="right", padx=(6, 0))
-            try:
-                self.pbar.pack(fill="x", padx=14, pady=(4, 2), after=self.d_row)
-                self.pbar.set(0)
-                self.lbl_dl.pack(fill="x", padx=14, pady=(0, 4), after=self.pbar)
-            except Exception:
-                pass
-        # VRAM estimate always visible after download row
-        try:
-            self.lbl_vram.pack(fill="x", padx=14, pady=(2, 2), after=self.lbl_dl)
-        except Exception:
-            pass
+            self.pbar.pack(fill="x", padx=14, pady=(4, 2), after=self.d_row)
+            self.lbl_dl.pack(fill="x", padx=14, pady=(0, 4), after=self.pbar)
+        elif ok:
+            self.btn_del_model.configure(state="normal", text=t("set_delete"))
+            self.btn_del_model.pack(side="right", padx=(0, 6))
+            self.pbar.pack(fill="x", padx=14, pady=(4, 2), after=self.d_row)
+            self.pbar.set(1)
+            self.lbl_dl.pack(fill="x", padx=14, pady=(0, 4), after=self.pbar)
+        else:
+            leftover = mm.has_cache(size)
+            self.btn_dl.configure(
+                state="normal",
+                text=t("set_resume") if leftover else t("set_download"),
+            )
+            self.btn_dl.pack(side="right", padx=(6, 0))
+            if leftover:
+                self.btn_del_model.pack(side="right", padx=(0, 6))
+            self.pbar.pack(fill="x", padx=14, pady=(4, 2), after=self.d_row)
+            self.pbar.set(0)
+            self.lbl_dl.pack(fill="x", padx=14, pady=(0, 4), after=self.pbar)
 
     def _start_download(self) -> None:
         size = self.cmb_model.get()
+        # second click = stop
         if self._dl_size:
+            mm.cancel_download(size)
+            self.lbl_dl.configure(text=t("set_stopped"), text_color=T["muted"])
+            self.pbar.set(0)
+            self._dl_size = None
+            self._refresh_model_status()
             return
+
         self._dl_size = size
-        self.btn_dl.configure(state="disabled")
-        self.lbl_dl.configure(text=t("set_downloading", pct=0))
+        self.pbar.set(0)
+        self.lbl_dl.configure(text=t("set_downloading", pct=0), text_color=T["amber"])
+        self._refresh_model_status()
 
         def on_progress(pct: int) -> None:
             try:
                 self.after(0, self.pbar.set, pct / 100.0)
-                self.after(0, self.lbl_dl.configure, {"text": t("set_downloading", pct=pct)})
+                self.after(
+                    0,
+                    lambda: self.lbl_dl.configure(
+                        text=t("set_downloading", pct=pct), text_color=T["amber"]
+                    ),
+                )
             except Exception:
                 pass
 
@@ -4250,10 +4675,15 @@ class SettingsWindow(ctk.CTkToplevel):
             def finish() -> None:
                 self._dl_size = None
                 if ok:
-                    self.lbl_dl.configure(text=t("set_download_done"), text_color="#a6e3a1")
+                    self.lbl_dl.configure(text=t("set_download_done"), text_color=T["muted"])
                     self.pbar.set(1)
+                elif err == "stopped":
+                    self.lbl_dl.configure(text=t("set_stopped"), text_color=T["muted"])
+                    self.pbar.set(0)
                 else:
-                    self.lbl_dl.configure(text=t("set_download_fail", err=err or ""), text_color="#f38ba8")
+                    self.lbl_dl.configure(
+                        text=t("set_download_fail", err=err or ""), text_color=T["faint"]
+                    )
                 self._refresh_model_status()
 
             try:
@@ -4265,12 +4695,24 @@ class SettingsWindow(ctk.CTkToplevel):
 
     def _delete_model(self) -> None:
         size = self.cmb_model.get()
+        # stop active download first so files are not locked
+        if self._dl_size:
+            try:
+                mm.cancel_download(size)
+            except Exception:
+                pass
+            self._dl_size = None
+            time.sleep(0.4)
         try:
             mm.delete_model(size)
-            self._refresh_model_status()
-            self.app.on_log("info", f"{t('set_delete')}: {size}")
         except Exception as e:
             self.app.on_log("error", str(e))
+            return
+        self._dl_size = None
+        self.pbar.set(0)
+        self.lbl_dl.configure(text="")
+        self._refresh_model_status()
+        self.app.on_log("info", f"{t('set_delete')}: {size}")
 
     def _open_folder(self) -> None:
         path = mm.models_root()
@@ -4327,6 +4769,9 @@ class SettingsWindow(ctk.CTkToplevel):
                 CFG["tr_model"] = snap.get("tr_model", "")
                 CFG["tr_lang_to"] = snap["tr_lang_to"]
                 CFG["tr_provider"] = snap["tr_provider"]
+            if hasattr(self, "chk_tr_hotkey_only"):
+                CFG["tr_hotkey_only"] = bool(self.chk_tr_hotkey_only.get())
+                # tr_hotkey itself is already in CFG (set during capture)
             if hasattr(self, "cmb_tr_model"):
                 CFG["tr_local_model"] = self.cmb_tr_model.get()
             if hasattr(self, "_tr_dev"):

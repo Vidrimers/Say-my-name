@@ -27,18 +27,28 @@ def _unload_local() -> None:
 
 
 def _clean_translated(text: str) -> str:
-    """Drop leading language tags some models/APIs emit (en. / ru: / eng_Latn …)."""
+    """Strip language tags at start/end: 'en! text', 'text en'."""
     import re
 
     s = (text or "").strip()
-    s = re.sub(
-        r"^(?:[a-z]{2,3}_[A-Za-z]{2,8}|[a-z]{2}|auto)(?:\s*[.:：]|\s)",
-        "",
-        s,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    return s.strip()
+    lang = r"(?:[a-z]{2,3}_[A-Za-z]{2,8}|[a-z]{2}|auto)"
+
+    # leading: 'en. text', 'en text', 'en! text'
+    for _ in range(4):
+        s2 = re.sub(
+            rf"^{lang}(?:\s*[.:!]|\s+)",
+            "",
+            s,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if s2 == s:
+            break
+        s = s2.strip()
+
+    # trailing: 'text en', 'text. en'
+    s = re.sub(rf"(?:\s|[.:!])+{lang}$", "", s, flags=re.IGNORECASE).strip()
+    return s
 
 
 def translate_api(text: str, cfg: dict) -> str:
@@ -108,6 +118,7 @@ def _load_local(cfg: dict):
     with _model_lock:
         if _local_model is not None:
             return _local_model
+        # also stop any half-built instance
         mid = cfg.get("tr_local_model", "opus-mt-en-ru")
         m = next(
             (
@@ -132,11 +143,11 @@ def _load_local(cfg: dict):
             tok = AutoTokenizer.from_pretrained(repo)
             model = AutoModelForSeq2SeqLM.from_pretrained(
                 repo,
-                device_map="auto" if device == "cuda" else None,
-                torch_dtype=torch.float16 if device == "cuda" else None,
+                torch_dtype=torch.float16 if device == "cuda" else torch.float32,
             )
-            if device != "cuda":
-                model.eval()
+            if device == "cuda":
+                model = model.to("cuda")
+            model.eval()
         except Exception as e:
             raise RuntimeError(f"Load failed: {e}")
         _local_model = (model, tok, repo, device)
@@ -160,56 +171,54 @@ def translate_local(text: str, cfg: dict) -> str:
         import torch  # noqa: F401
     except ImportError:
         raise RuntimeError("NO_TORCH")
+
     model, tok, repo, device = _load_local(cfg)
     lang = cfg.get("tr_lang_to", "auto")
-    import torch
+
+    def gen(src_lang=None, tgt_token=None, **kw):
+        if src_lang:
+            tok.src_lang = src_lang
+        inputs = tok(text, return_tensors="pt", truncation=True, max_length=512)
+        if device == "cuda":
+            inputs = {k: v.to(model.device) for k, v in inputs.items()}
+        kw.setdefault("max_new_tokens", 400)
+        if tgt_token is not None:
+            kw["forced_bos_token_id"] = tgt_token
+        out = model.generate(**inputs, **kw)
+        return tok.decode(out[0], skip_special_tokens=True).strip()
 
     try:
         if "nllb" in repo:
-            # NLLB: src/tgt language codes
-            tgt = "rus_Latn" if lang == "ru" else ("eng_Latn" if lang == "en" else "eng_Latn")
-            src = "rus_Cyrl" if lang == "ru" else "eng_Latn"
-            # try to keep source same as tgt if explicit
+            # explicit direction: translate INTO lang (auto -> English)
             if lang == "ru":
-                src = "eng_Latn"
-            elif lang == "en":
-                src = "rus_Cyrl"
-            tok.src_lang = src if lang != "auto" else "eng_Latn"
-            inputs = tok(text, return_tensors="pt", truncation=True)
-            if device == "cuda":
-                inputs = {k: v.to(model.device) for k, v in inputs.items()}
-            out = model.generate(**inputs, max_new_tokens=400)
-            return tok.decode(out[0], skip_special_tokens=True).strip()
+                src, tgt = "eng_Latn", "rus_Cyrl"
+            else:
+                src, tgt = "rus_Cyrl", "eng_Latn"
+            tok.src_lang = src
+            tgt_id = tok.convert_tokens_to_ids(tgt)
+            return gen(src_lang=src, tgt_token=tgt_id)
+
         if "m2m100" in repo:
-            src = "ru" if lang == "ru" else "en"
-            tgt = "en" if lang == "en" else "ru"
             if lang == "ru":
                 src, tgt = "en", "ru"
-            elif lang == "en":
+            else:
                 src, tgt = "ru", "en"
             tok.src_lang = src
-            inputs = tok(text, return_tensors="pt", truncation=True)
-            out = model.generate(**inputs, forced_bos_token_id=tok.convert_tokens_to_ids(tgt), max_new_tokens=400)
-            return tok.decode(out[0], skip_special_tokens=True).strip()
+            tgt_id = tok.convert_tokens_to_ids(tgt)
+            return gen(src_lang=src, tgt_token=tgt_id)
+
         # opus-mt pair models
         if "en-ru" in repo:
             src, tgt = "en", "ru"
         elif "ru-en" in repo:
             src, tgt = "ru", "en"
         elif "mul-en" in repo:
-            src, tgt = "en", "en"  # model assumes source != en
-            inputs = tok(text, return_tensors="pt", truncation=True)
-            out = model.generate(**inputs, max_new_tokens=400)
-            return tok.decode(out[0], skip_special_tokens=True).strip()
+            # many -> english
+            return gen()
         else:
-            src, tgt = "en", "ru" if lang == "ru" else "en"
-        inputs = tok(text, return_tensors="pt", truncation=True)
-        out = model.generate(
-            **inputs,
-            forced_bos_token_id=tok.convert_tokens_to_ids(tgt),
-            max_new_tokens=400,
-        )
-        return tok.decode(out[0], skip_special_tokens=True).strip()
+            src, tgt = ("en", "ru") if lang == "ru" else ("ru", "en")
+        tgt_id = tok.convert_tokens_to_ids(tgt)
+        return gen(tgt_token=tgt_id)
     except Exception as e:
         raise RuntimeError(f"Translate failed: {e}")
 
