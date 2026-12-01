@@ -19,6 +19,8 @@ import numpy as np
 import pyperclip
 import sounddevice as sd
 
+import dpi
+
 APP_DIR = Path(__file__).parent
 CONFIG_PATH = APP_DIR / "config.json"
 ICON_PATH = APP_DIR / "app.ico"
@@ -57,44 +59,154 @@ def _iter_process_hwnds():
     return found
 
 
+# ---- window icon ----
+# Tk must not load the .ico itself: iconbitmap() uses LoadImage(0,0), which
+# picks the FIRST entry (16 px) and the taskbar scales that up to 30 px —
+# permanently blurry no matter how good the artwork is. We answer WM_GETICON
+# (the shell asks per-DPI) and set WM_SETICON/class icons ourselves.
+
+WM_GETICON = 0x007F
+WM_SETICON = 0x0080
+ICON_SMALL, ICON_BIG = 0, 1
+GWLP_WNDPROC = -4
+GCLP_HICON, GCLP_HICONSM = -14, -34
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+
+_wndproc_refs: list = []  # keep ctypes callbacks alive
+_subclassed_hwnds: set = set()
+_hicon_cache: dict = {}  # px size -> HICON
+
+
+def _win_dlls():
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.LoadImageW.restype = ctypes.c_void_p
+    user32.LoadImageW.argtypes = [
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_uint,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    user32.SendMessageW.restype = ctypes.c_void_p
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM,
+    ]
+    user32.CallWindowProcW.restype = ctypes.c_ssize_t
+    user32.CallWindowProcW.argtypes = [
+        ctypes.c_void_p, wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM,
+    ]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM,
+    ]
+    user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+    user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    user32.SetClassLongPtrW.restype = ctypes.c_void_p
+    user32.SetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    return ctypes, user32
+
+
+def _load_hicon(icon_path: Path, px: int):
+    """HICON for an exact pixel size (cached — the shell may ask repeatedly)."""
+    key = int(px)
+    h = _hicon_cache.get(key)
+    if h:
+        return h
+    try:
+        _, user32 = _win_dlls()
+        h = user32.LoadImageW(None, str(icon_path), IMAGE_ICON, key, key, LR_LOADFROMFILE)
+        if h:
+            _hicon_cache[key] = h
+        return h
+    except Exception:
+        return 0
+
+
+def _install_wndproc(hwnd: int, icon_path: Path) -> None:
+    """Handle WM_GETICON: return an icon at the size the shell asks for."""
+    if not hwnd or hwnd in _subclassed_hwnds:
+        return
+    try:
+        ctypes, user32 = _win_dlls()
+        from ctypes import wintypes
+
+        holder = {"old": 0}
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, wintypes.HWND, ctypes.c_uint,
+            wintypes.WPARAM, wintypes.LPARAM,
+        )
+
+        def _proc(h, msg, wparam, lparam):
+            try:
+                if msg == WM_GETICON:
+                    scale = (int(lparam) or 96) / 96.0
+                    if int(wparam) == ICON_BIG:
+                        px = max(32, round(32 * scale))
+                    else:
+                        # 24 px logical = taskbar size (30 px at 125%)
+                        px = max(16, round(24 * scale))
+                    hicon = _load_hicon(icon_path, px)
+                    if hicon:
+                        return hicon
+            except Exception:
+                pass
+            try:
+                if holder["old"]:
+                    return user32.CallWindowProcW(holder["old"], h, msg, wparam, lparam)
+            except Exception:
+                pass
+            return user32.DefWindowProcW(h, msg, wparam, lparam)
+
+        new_proc = WNDPROC(_proc)
+        prev = user32.SetWindowLongPtrW(
+            wintypes.HWND(int(hwnd)), GWLP_WNDPROC, ctypes.cast(new_proc, ctypes.c_void_p).value
+        )
+        if prev:
+            holder["old"] = prev
+            _wndproc_refs.append(new_proc)
+            _subclassed_hwnds.add(int(hwnd))
+    except Exception:
+        pass
+
+
+def _iter_process_hwnds():
+    """All top-level HWNDs of this process (Tk winfo_id is not always enough)."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    pid = ctypes.windll.kernel32.GetCurrentProcessId()
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_proc(hwnd, _lparam):
+        p = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value == pid and user32.IsWindowVisible(hwnd):
+            found.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(enum_proc, 0)
+    return found
+
+
 def set_window_icon(widget, icon_path: Path) -> None:
-    """Apply .ico to window class — this is what the Windows taskbar shows."""
-    if not icon_path.exists():
+    """Apply .ico to the window — what the caption and the taskbar show."""
+    if not icon_path.exists() or sys.platform != "win32":
         return
 
+    # stop CustomTkinter from replacing the icon with its own logo at +200 ms
     try:
-        widget.iconbitmap(str(icon_path))
-    except Exception:
-        pass
-    try:
-        widget.wm_iconbitmap(default=str(icon_path))
+        widget._iconbitmap_method_called = True
     except Exception:
         pass
 
-    if sys.platform != "win32":
-        return
-
     try:
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-
-        WM_SETICON = 0x0080
-        ICON_SMALL, ICON_BIG = 0, 1
-        IMAGE_ICON = 1
-        LR_LOADFROMFILE = 0x0010
-        GCLP_HICON, GCLP_HICONSM = -14, -34
-
-        set_cls = getattr(kernel32, "SetClassLongPtrW", None) or user32.SetClassLongW
-
-        # 125% DPI: small=16, big=32/48 — pick real sizes from the .ico
-        hicon_big = user32.LoadImageW(
-            None, str(icon_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE
-        )
-        hicon_sm = user32.LoadImageW(
-            None, str(icon_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE
-        )
+        _, user32 = _win_dlls()
+        # 32 px logical big (Alt-Tab), 24 px logical small (taskbar/caption)
+        hicon_big = _load_hicon(icon_path, dpi.px(32))
+        hicon_sm = _load_hicon(icon_path, dpi.px(24))
         if not hicon_big:
             return
 
@@ -117,10 +229,33 @@ def set_window_icon(widget, icon_path: Path) -> None:
                 user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big)
                 if hicon_sm:
                     user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_sm)
-                set_cls(hwnd, GCLP_HICON, hicon_big)
-                set_cls(hwnd, GCLP_HICONSM, hicon_sm or hicon_big)
+                user32.SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big)
+                user32.SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_sm or hicon_big)
             except Exception:
                 pass
+            _install_wndproc(hwnd, icon_path)
+    except Exception:
+        pass
+
+
+def _patch_ctk_titlebar_icon() -> None:
+    """CTk stamps its own logo icon on every window at +200 ms after init.
+
+    Swap that hook for our icon so every CTk window (main, settings,
+    processes, …) shows the app icon instead of the CustomTkinter one.
+    """
+    try:
+        import customtkinter
+
+        def _ours(self) -> None:
+            try:
+                self._iconbitmap_method_called = True
+            except Exception:
+                pass
+            set_window_icon(self, ICON_PATH)
+
+        customtkinter.CTk._windows_set_titlebar_icon = _ours
+        customtkinter.CTkToplevel._windows_set_titlebar_icon = _ours
     except Exception:
         pass
 
@@ -143,6 +278,7 @@ def schedule_window_icon(widget, icon_path: Path) -> None:
             widget.after(delay, _apply)
     except Exception:
         pass
+
 
 import i18n
 from i18n import t
@@ -955,6 +1091,8 @@ class CompactWindow:
     def __init__(self, app: "App") -> None:
         import tkinter as tk
 
+        self.W = dpi.px(72)
+        self.H = dpi.px(32)
         self.app = app
         self.win = tk.Toplevel(app)
         self.win.overrideredirect(True)
@@ -1091,25 +1229,25 @@ class CompactWindow:
 
         c.create_rectangle(0, 0, w - 1, h - 1, fill="#1c1c28", outline="")
         # red border (2px)
-        c.create_rectangle(1, 1, w - 2, h - 2, outline=border, width=2)
+        c.create_rectangle(1, 1, w - 2, h - 2, outline=border, width=dpi.px(2))
 
         if recording:
             dot = "#ff1e2d" if self._blink_on else "#5a1a22"
         else:
             dot = "#c23a48"
 
-        r = 4
-        cx, cy = 16, h // 2
+        r = dpi.px(4)
+        cx, cy = dpi.px(16), h // 2
         c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=dot, outline="")
 
         label = "#ff4d5e" if recording else "#c8ccd8"
         c.create_text(
-            cx + r + 6,
+            cx + r + dpi.px(6),
             cy,
             text="REC",
             anchor="w",
             fill=label,
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", dpi.px(10), "bold"),
         )
 
     def _on_context(self, event) -> None:
@@ -2395,11 +2533,12 @@ class App(ctk.CTk):
         try:
             if str(self.state()) != "normal":
                 return
+            # save in 100%-DPI units: CTk scales them back on restore
             CFG["win_main"] = {
                 "x": self.winfo_x(),
                 "y": self.winfo_y(),
-                "w": self.winfo_width(),
-                "h": self.winfo_height(),
+                "w": dpi.unpx(self.winfo_width()),
+                "h": dpi.unpx(self.winfo_height()),
             }
             save_config(CFG)
         except Exception:
@@ -2469,7 +2608,7 @@ class HuntOverlay:
         lbl = tk.Label(
             self.win,
             text="◎",
-            font=("Segoe UI", 48, "bold"),
+            font=("Segoe UI", dpi.px(48), "bold"),
             bg="#000000",
             fg="#ff2e2e",
         )
@@ -2477,7 +2616,7 @@ class HuntOverlay:
         tip = tk.Label(
             self.win,
             text=t("hunt_tip"),
-            font=("Segoe UI", 12),
+            font=("Segoe UI", dpi.px(12)),
             bg="#000000",
             fg="#e8f0f4",
         )
@@ -2544,7 +2683,7 @@ class ProcessesWindow(ctk.CTkToplevel):
         self.configure(fg_color=T["bg"])
         try:
             _mx, _my = app.winfo_x(), app.winfo_y()
-            self.geometry(f"520x520+{_mx + 60}+{_my + 60}")
+            self.geometry(f"520x520+{_mx + dpi.px(60)}+{_my + dpi.px(60)}")
         except Exception:
             pass
         try:
@@ -3027,7 +3166,7 @@ class CompactToast:
         except Exception:
             pass
 
-        body = tk.Frame(self.win, bg=base_bg, padx=8, pady=6)
+        body = tk.Frame(self.win, bg=base_bg, padx=dpi.px(8), pady=dpi.px(6))
         body.pack(fill="both", expand=True)
 
         tk.Label(
@@ -3035,8 +3174,8 @@ class CompactToast:
             text=text,
             bg=base_bg,
             fg=fg,
-            font=("Segoe UI", 11),
-            wraplength=320,
+            font=("Segoe UI", dpi.px(11)),
+            wraplength=dpi.px(320),
             justify="left",
         ).pack(anchor="w")
 
@@ -3046,10 +3185,10 @@ class CompactToast:
                 text=f"{t('compact_tr_label')}: {translation}",
                 bg=base_bg,
                 fg="#e0a34b" if bg == "dark" else "#8a5a00",
-                font=("Segoe UI", 10, "bold"),
-                wraplength=320,
+                font=("Segoe UI", dpi.px(10), "bold"),
+                wraplength=dpi.px(320),
                 justify="left",
-            ).pack(anchor="w", pady=(2, 0))
+            ).pack(anchor="w", pady=(dpi.px(2), 0))
 
         # position under compact widget if shown, else near anchor / main window
         try:
@@ -3062,12 +3201,12 @@ class CompactToast:
                 cy = app.compact.win.winfo_y() + app.compact.H + 8
             elif anchor is not None and anchor.winfo_exists():
                 cx = anchor.winfo_x()
-                cy = anchor.winfo_y() + 80
+                cy = anchor.winfo_y() + dpi.px(80)
             else:
-                cx = app.winfo_x() + 40
-                cy = app.winfo_y() + 80
+                cx = app.winfo_x() + dpi.px(40)
+                cy = app.winfo_y() + dpi.px(80)
         except Exception:
-            cx, cy = 120, 120
+            cx, cy = dpi.px(120), dpi.px(120)
 
         self.win.update_idletasks()
         w = self.win.winfo_reqwidth()
@@ -3118,6 +3257,7 @@ class SettingsWindow(ctk.CTkToplevel):
         super().__init__(app)
         self.app = app
         self._from_compact = from_compact
+        schedule_window_icon(self, ICON_PATH)
         self.title(t("settings_title"))
         # 125% DPI: 440×640 logical → 550×800 physical (height = main window)
         self.geometry("480x680")
@@ -3144,7 +3284,7 @@ class SettingsWindow(ctk.CTkToplevel):
             pass
         try:
             _mx, _my = app.winfo_x(), app.winfo_y()
-            self.geometry(f"440x640+{_mx + 40}+{_my + 40}")
+            self.geometry(f"440x640+{_mx + dpi.px(40)}+{_my + dpi.px(40)}")
         except Exception:
             pass
         self.grab_set()
@@ -5876,6 +6016,8 @@ def _norm_mod(name: str) -> str:
 
 
 def main() -> None:
+    dpi.setup()  # before any Tk window: stops Windows from bitmap-stretching the UI
+    _patch_ctk_titlebar_icon()  # before CTk windows exist: our icon, not CTk's logo
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:

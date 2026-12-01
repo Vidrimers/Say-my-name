@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="img/logo.png" alt="SAY MY NAME" width="220">
+</p>
+
 # SAY MY NAME
 
 **Languages:** 🇬🇧 [English](README.md) · 🇷🇺 [Русский](README.ru.md)

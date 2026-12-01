@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path
 from tkinter import ttk
 
+import dpi
+
 
 def apply_zip(url: str, root: Path, ui) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": "SAY-MY-NAME"})
@@ -60,29 +62,30 @@ def apply_zip(url: str, root: Path, ui) -> None:
 
 class UpdaterUI:
     def __init__(self) -> None:
+        dpi.setup()
         self.root = tk.Tk()
         self.root.overrideredirect(True)  # no titlebar / close button
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#151b20")
-        self.root.geometry("420x150+200+200")
+        self.root.geometry(f"{dpi.px(420)}x{dpi.px(150)}+{dpi.px(200)}+{dpi.px(200)}")
 
         tk.Label(
             self.root,
             text="Updating…",
             bg="#151b20",
             fg="#e8f0f4",
-            font=("Segoe UI", 14, "bold"),
-        ).pack(anchor="w", padx=22, pady=(22, 4))
+            font=("Segoe UI", dpi.px(14), "bold"),
+        ).pack(anchor="w", padx=dpi.px(22), pady=(dpi.px(22), dpi.px(4)))
 
         self.lbl = tk.Label(
             self.root,
             text="Preparing…",
             bg="#151b20",
             fg="#7e919e",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", dpi.px(10)),
         )
-        self.lbl.pack(anchor="w", padx=22)
+        self.lbl.pack(anchor="w", padx=dpi.px(22))
 
         style = ttk.Style(self.root)
         try:
@@ -95,10 +98,10 @@ class UpdaterUI:
             self.root,
             mode="determinate",
             maximum=100,
-            length=360,
+            length=dpi.px(360),
             style="Up.Horizontal.TProgressbar",
         )
-        self.bar.pack(padx=22, pady=(18, 22))
+        self.bar.pack(padx=dpi.px(22), pady=(dpi.px(18), dpi.px(22)))
 
         self.root.protocol("WM_DELETE_WINDOW", lambda: None)
 
