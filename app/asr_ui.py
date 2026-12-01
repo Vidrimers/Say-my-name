@@ -164,6 +164,11 @@ DEFAULT_CONFIG = {
     "device": "auto",
     "compute_type": "auto",
     "monitor_open": False,
+    "compact_show_text": True,
+    "compact_show_tr": False,
+    "compact_bg": "dark",
+    "compact_opacity": 85,
+    "compact_duration": 3,
     "mic": "",
     "silence_stop": False,
     "close_to_tray": False,
@@ -187,7 +192,8 @@ DEFAULT_CONFIG = {
     "silence_sec": 2.0,
     "device_choice": "auto",
     "topmost": False,
-    "compact_on_start": False,
+    "start_mode": "normal",
+    "last_mode": "normal",
 }
 
 
@@ -197,7 +203,11 @@ def load_config() -> dict:
             cfg = json.load(f)
     except Exception:
         cfg = {}
-    return {**DEFAULT_CONFIG, **cfg}
+    merged = {**DEFAULT_CONFIG, **cfg}
+    if "start_mode" not in cfg and cfg.get("compact_on_start"):
+        merged["start_mode"] = "compact"
+    merged.pop("compact_on_start", None)
+    return merged
 
 
 def save_config(cfg: dict) -> None:
@@ -408,13 +418,15 @@ def _stop_and_process() -> None:
         do_tr = CFG.get("tr_enable") and (
             not CFG.get("tr_hotkey_only") or _state.get("want_translate")
         )
+        src_text = text
+        tr_text = None
         if do_tr:
-            src_text = text
             _emit("text", src_text)  # original
             _journal_append(src_text)
             try:
                 _emit("info", "log_translating")
-                text = mt_translate.translate(src_text, CFG)
+                tr_text = mt_translate.translate(src_text, CFG)
+                text = tr_text
                 _emit("text", f"[{t('tr_tag')}] {text}")
                 _journal_append(f"[{t('tr_tag')}] {text}")
             except Exception as e:
@@ -432,6 +444,11 @@ def _stop_and_process() -> None:
         _release_prekey()
         _state["want_translate"] = False
         _emit("ok", "log_pasted", dt=dt)
+        if ui is not None:
+            toast_t = src_text if CFG.get("compact_show_text", True) else ""
+            toast_tr = tr_text if CFG.get("compact_show_tr") else None
+            if toast_t or toast_tr:
+                ui.after(0, ui.show_compact_toast, toast_t, toast_tr)
     except Exception as e:
         _emit("error", "log_err", err=str(e))
         ui = _state.get("ui")
@@ -1527,7 +1544,9 @@ class App(ctk.CTk):
             # still preload in background
             threading.Thread(target=_load_model, daemon=True).start()
 
-        if CFG.get("compact_on_start"):
+        if CFG.get("start_mode") == "compact" or (
+            CFG.get("start_mode") == "last" and CFG.get("last_mode") == "compact"
+        ):
             # Hide main immediately so it never flashes on screen
             self.withdraw()
             self.after(50, self.show_compact)
@@ -2238,6 +2257,8 @@ class App(ctk.CTk):
         except Exception:
             pass
         self.on_log("info", "compact shown")
+        CFG["last_mode"] = "compact"
+        save_config(CFG)
 
     def show_main(self) -> None:
         if self.compact is not None and self.compact.winfo_exists():
@@ -2252,6 +2273,22 @@ class App(ctk.CTk):
             self.focus_force()
         except Exception:
             pass
+        CFG["last_mode"] = "normal"
+        save_config(CFG)
+
+    def show_compact_toast(self, text: str = "", translation: str | None = None) -> None:
+        """Toast under the compact widget; only while compact mode is visible."""
+        if not text and not translation:
+            return
+        c = self.compact
+        if c is None or not c.winfo_exists():
+            return
+        try:
+            if not c.win.winfo_ismapped() or c.win.state() == "withdrawn":
+                return
+        except Exception:
+            return
+        CompactToast(self, text, translation)
 
     # ---- settings ----
 
@@ -2945,6 +2982,137 @@ class ProcessesWindow(ctk.CTkToplevel):
         self.app.proc_win = None
 
 
+class CompactToast:
+    """Floating toast under the compact widget (or center of screen)."""
+
+    def __init__(
+        self,
+        app: "App",
+        text: str,
+        translation: str | None = None,
+        *,
+        bg: str | None = None,
+        opacity: float | None = None,
+        duration: int | None = None,
+        anchor: object | None = None,
+    ):
+        import tkinter as tk
+
+        # single toast at a time — replace a still-visible one
+        old = getattr(app, "_compact_toast", None)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:
+                pass
+        app._compact_toast = self
+
+        self.app = app
+        self.win = tk.Toplevel(app)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+
+        bg = bg or CFG.get("compact_bg", "dark")
+        palette = {
+            "dark": ("#1c1c28", T["text"]),
+            "light": ("#f4f6f8", "#1a1a1a"),
+            "red": ("#7a1520", "#ffffff"),
+        }
+        base_bg, fg = palette.get(bg, palette["dark"])
+        if opacity is None:
+            opacity = float(CFG.get("compact_opacity", 85))
+        opacity = max(0.3, min(1.0, opacity / 100.0))
+        try:
+            self.win.attributes("-alpha", opacity)
+        except Exception:
+            pass
+
+        body = tk.Frame(self.win, bg=base_bg, padx=8, pady=6)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(
+            body,
+            text=text,
+            bg=base_bg,
+            fg=fg,
+            font=("Segoe UI", 11),
+            wraplength=320,
+            justify="left",
+        ).pack(anchor="w")
+
+        if translation:
+            tk.Label(
+                body,
+                text=f"{t('compact_tr_label')}: {translation}",
+                bg=base_bg,
+                fg="#e0a34b" if bg == "dark" else "#8a5a00",
+                font=("Segoe UI", 10, "bold"),
+                wraplength=320,
+                justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+        # position under compact widget if shown, else near anchor / main window
+        try:
+            if (
+                app.compact is not None
+                and app.compact.winfo_exists()
+                and app.compact.win.winfo_ismapped()
+            ):
+                cx = app.compact.win.winfo_x()
+                cy = app.compact.win.winfo_y() + app.compact.H + 8
+            elif anchor is not None and anchor.winfo_exists():
+                cx = anchor.winfo_x()
+                cy = anchor.winfo_y() + 80
+            else:
+                cx = app.winfo_x() + 40
+                cy = app.winfo_y() + 80
+        except Exception:
+            cx, cy = 120, 120
+
+        self.win.update_idletasks()
+        w = self.win.winfo_reqwidth()
+        h = self.win.winfo_reqheight()
+        self.win.geometry(f"{w}x{h}+{cx}+{cy}")
+
+        if duration is None:
+            duration = int(CFG.get("compact_duration", 3))
+        dur = max(1, int(duration))
+        self._fade_after(dur * 1000)
+
+    def _fade_after(self, delay_ms: int) -> None:
+        try:
+            self.win.after(delay_ms, self._fade)
+        except Exception:
+            self.destroy()
+
+    def _fade(self) -> None:
+        # step alpha down
+        try:
+            cur = self.win.attributes("-alpha")
+        except Exception:
+            self.destroy()
+            return
+        if cur > 0.1:
+            try:
+                self.win.attributes("-alpha", max(0.0, cur - 0.1))
+            except Exception:
+                pass
+            self._fade_after(40)
+        else:
+            self.destroy()
+
+    def destroy(self) -> None:
+        try:
+            if getattr(self.app, "_compact_toast", None) is self:
+                self.app._compact_toast = None
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
 class SettingsWindow(ctk.CTkToplevel):
     def __init__(self, app: App, from_compact: bool = False) -> None:
         super().__init__(app)
@@ -3480,6 +3648,14 @@ class SettingsWindow(ctk.CTkToplevel):
         if CFG.get("close_to_tray"):
             self.chk_tray.select()
         self.chk_tray.pack(anchor="w", padx=14, pady=6)
+        ctk.CTkLabel(
+            rec,
+            text=t("close_to_tray_note"),
+            text_color=T["faint"],
+            font=ctk.CTkFont(family=BODY, size=10),
+            wraplength=360,
+            justify="left",
+        ).pack(anchor="w", padx=28, pady=(0, 6))
 
         self.chk_autostart = ctk.CTkCheckBox(
             rec,
@@ -3502,18 +3678,110 @@ class SettingsWindow(ctk.CTkToplevel):
             justify="left",
         ).pack(anchor="w", padx=28, pady=(0, 6))
 
-        self.chk_compact = ctk.CTkCheckBox(
+        ctk.CTkLabel(
+            rec, text=t("set_start_mode"), anchor="w",
+            font=ctk.CTkFont(family=DISPLAY, size=12, weight="bold"),
+            text_color=T["muted"],
+        ).pack(fill="x", padx=14, pady=(6, 2))
+        self._start_mode_var = ctk.StringVar(value=CFG.get("start_mode", "normal"))
+        for _val, _lbl in (
+            ("normal", t("set_start_normal")),
+            ("compact", t("set_start_compact")),
+            ("last", t("set_start_last")),
+        ):
+            ctk.CTkRadioButton(
+                rec, text=_lbl, variable=self._start_mode_var, value=_val,
+                font=ctk.CTkFont(family=BODY, size=12), fg_color=T["red"],
+            ).pack(anchor="w", padx=14, pady=2)
+        ctk.CTkLabel(
             rec,
-            text=t("set_compact_start"),
-            corner_radius=0,
-            fg_color=T["red"],
-            hover_color="#D92222",
-            text_color=T["text"],
+            text=t("set_start_last_note"),
+            text_color=T["faint"],
+            font=ctk.CTkFont(family=BODY, size=10),
+            wraplength=360,
+            justify="left",
+        ).pack(anchor="w", padx=28, pady=(2, 12))
+
+        # --- 4.5 Compact mode ---
+        cacc = accordion("compact", t("set_compact_acc"))
+
+        self.chk_c_text = ctk.CTkCheckBox(
+            cacc, text=t("compact_show_text"), corner_radius=0,
+            fg_color=T["red"], hover_color="#D92222", text_color=T["text"],
             font=ctk.CTkFont(family=BODY, size=12),
         )
-        if CFG.get("compact_on_start"):
-            self.chk_compact.select()
-        self.chk_compact.pack(anchor="w", padx=14, pady=(6, 12))
+        if CFG.get("compact_show_text", True):
+            self.chk_c_text.select()
+        self.chk_c_text.pack(anchor="w", padx=14, pady=(12, 4))
+
+        self.chk_c_tr = ctk.CTkCheckBox(
+            cacc, text=t("compact_show_tr"), corner_radius=0,
+            fg_color=T["red"], hover_color="#D92222", text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+        )
+        if CFG.get("compact_show_tr"):
+            self.chk_c_tr.select()
+        self.chk_c_tr.pack(anchor="w", padx=14, pady=(0, 10))
+
+        # background style
+        ctk.CTkLabel(
+            cacc, text=t("compact_bg"), anchor="w",
+            font=ctk.CTkFont(family=DISPLAY, size=12, weight="bold"),
+            text_color=T["muted"],
+        ).pack(fill="x", padx=14, pady=(4, 2))
+        self._compact_bg_var = ctk.StringVar(value=CFG.get("compact_bg", "dark"))
+        bg_row = ctk.CTkFrame(cacc, fg_color="transparent")
+        bg_row.pack(fill="x", padx=14, pady=(0, 8))
+        for val, lbl in (
+            ("dark", t("compact_bg_dark")),
+            ("light", t("compact_bg_light")),
+            ("red", t("compact_bg_red")),
+        ):
+            r = ctk.CTkRadioButton(
+                bg_row, text=lbl, variable=self._compact_bg_var, value=val,
+                font=ctk.CTkFont(family=BODY, size=12), fg_color=T["red"],
+            )
+            r.pack(side="left", padx=(0, 12))
+
+        # opacity slider
+        ctk.CTkLabel(
+            cacc, text=t("compact_opacity"), anchor="w",
+            font=ctk.CTkFont(family=BODY, size=12), text_color=T["muted"],
+        ).pack(fill="x", padx=14, pady=(6, 2))
+        self.slider_opacity = ctk.CTkSlider(
+            cacc, from_=30, to=100, number_of_steps=70,
+            button_color=T["red"], progress_color=T["red"],
+            command=lambda v: self.lbl_opacity.configure(text=f"{int(float(v))}%"),
+        )
+        self.slider_opacity.set(float(CFG.get("compact_opacity", 85)))
+        self.slider_opacity.pack(fill="x", padx=14)
+        self.lbl_opacity = ctk.CTkLabel(
+            cacc, text=f"{int(CFG.get('compact_opacity', 85))}%",
+            text_color=T["muted"], font=ctk.CTkFont(family=BODY, size=11), anchor="w",
+        )
+        self.lbl_opacity.pack(fill="x", padx=14, pady=(0, 4))
+
+        # duration
+        ctk.CTkLabel(
+            cacc, text=t("compact_duration"), anchor="w",
+            font=ctk.CTkFont(family=BODY, size=12), text_color=T["muted"],
+        ).pack(fill="x", padx=14, pady=(8, 2))
+        self.ent_c_dur = ctk.CTkEntry(
+            cacc, width=100, corner_radius=0, fg_color=T["panel"],
+            border_color=T["line"], text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+        )
+        self.ent_c_dur.insert(0, str(CFG.get("compact_duration", 3)))
+        self.ent_c_dur.pack(anchor="w", padx=14, pady=(0, 8))
+
+        # test button
+        ctk.CTkButton(
+            cacc, text=t("compact_test"), width=110, height=32, corner_radius=0,
+            fg_color=T["panel"], hover_color="#243038", border_width=1,
+            border_color=T["line"], text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+            command=self._test_compact_toast,
+        ).pack(anchor="w", padx=14, pady=(4, 12))
 
         # --- 5. Journal ---
         journal = accordion("journal", t("set_journal"))
@@ -4621,6 +4889,25 @@ class SettingsWindow(ctk.CTkToplevel):
         except Exception:
             pass
 
+    def _test_compact_toast(self) -> None:
+        """Preview toast with test phrase and current (unsaved) widget values."""
+        show_text = bool(self.chk_c_text.get())
+        show_tr = bool(self.chk_c_tr.get())
+        bg = self._compact_bg_var.get()
+        try:
+            opacity = float(self.slider_opacity.get())
+        except Exception:
+            opacity = 85.0
+        try:
+            dur = max(1, int(self.ent_c_dur.get().strip() or "3"))
+        except Exception:
+            dur = 3
+        text = "Приветики" if show_text else ""
+        tr = "Hello world" if show_tr else None
+        if not text and not tr:
+            return
+        CompactToast(self.app, text, tr, bg=bg, opacity=opacity, duration=dur, anchor=self)
+
     def _hk_label(self) -> str:
         if self._capturing_hotkey:
             return t("set_hotkey_capture")
@@ -4943,7 +5230,18 @@ class SettingsWindow(ctk.CTkToplevel):
             except Exception:
                 pass
         CFG["topmost"] = bool(self.chk_top.get())
-        CFG["compact_on_start"] = bool(self.chk_compact.get())
+        CFG["start_mode"] = self._start_mode_var.get()
+        CFG["compact_show_text"] = bool(self.chk_c_text.get())
+        CFG["compact_show_tr"] = bool(self.chk_c_tr.get())
+        CFG["compact_bg"] = self._compact_bg_var.get()
+        try:
+            CFG["compact_opacity"] = int(float(self.slider_opacity.get()))
+        except Exception:
+            CFG["compact_opacity"] = 85
+        try:
+            CFG["compact_duration"] = max(1, int(self.ent_c_dur.get().strip() or "3"))
+        except Exception:
+            CFG["compact_duration"] = 3
         save_config(CFG)
 
         i18n.set_lang(ui_lang)
