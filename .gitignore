@@ -10,9 +10,9 @@ assets/
 venv/
 
 #files
-tools/release.bat
+tools/*
+!tools/build_release.py
 SAY MY NAME.lnk
-tools/bump_version.py
 app/config.json
 *.pyc
 *.pyo
