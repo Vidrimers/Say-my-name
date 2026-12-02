@@ -319,6 +319,7 @@ DEFAULT_CONFIG = {
     "tr_model": "",
     "tr_lang_to": "auto",
     "tr_keep_model": False,
+    "asr_keep_model": False,
     "tr_hotkey_only": False,
     "tr_hotkey": "",
     "tr_local_model": "opus-mt-en-ru",
@@ -495,20 +496,29 @@ def _wav_bytes(frames: list) -> bytes:
     return buf.getvalue()
 
 
+def _unload_model() -> None:
+    _state["model"] = None
+    _state["model_name_loaded"] = None
+
+
 def _transcribe(audio: bytes) -> str:
     model = _load_model()
-    bio = io.BytesIO(audio)
-    language = CFG.get("language") or None
-    if language == "auto":
-        language = None
-    segments, info = model.transcribe(bio, language=language, beam_size=5, vad_filter=True)
     try:
-        mt_translate.set_source_language(getattr(info, "language", None) or None)
-    except Exception:
-        pass
-    parts = [seg.text.strip() for seg in segments if seg.text.strip()]
-    _emit("info", "log_lang", lang=info.language, pct=f"{info.language_probability:.0%}")
-    return " ".join(parts).strip()
+        bio = io.BytesIO(audio)
+        language = CFG.get("language") or None
+        if language == "auto":
+            language = None
+        segments, info = model.transcribe(bio, language=language, beam_size=5, vad_filter=True)
+        try:
+            mt_translate.set_source_language(getattr(info, "language", None) or None)
+        except Exception:
+            pass
+        parts = [seg.text.strip() for seg in segments if seg.text.strip()]
+        _emit("info", "log_lang", lang=info.language, pct=f"{info.language_probability:.0%}")
+        return " ".join(parts).strip()
+    finally:
+        if not CFG.get("asr_keep_model"):
+            _unload_model()
 
 
 def _paste_text(text: str) -> None:
@@ -1676,10 +1686,9 @@ class App(ctk.CTk):
         # poll hold-mode stop flags on the UI thread
         self.after(50, _poll_hold_stop)
         self.after(800, self._maybe_check_updates)
-        if not mm.is_downloaded(CFG.get("model", "small")):
-            threading.Thread(target=_load_model, daemon=True).start()
-        else:
-            # still preload in background
+        if CFG.get("asr_keep_model"):
+            # preload only when the model should stay in memory;
+            # otherwise it loads on the first dictation and unloads after it
             threading.Thread(target=_load_model, daemon=True).start()
 
         if CFG.get("start_mode") == "compact" or (
@@ -3655,6 +3664,28 @@ class SettingsWindow(ctk.CTkToplevel):
             command=self._open_folder,
         ).pack(side="right")
 
+        # 7) keep model in memory
+        self.chk_asr_keep = ctk.CTkCheckBox(
+            mod,
+            text=t("asr_keep_model"),
+            corner_radius=0,
+            fg_color=T["red"],
+            hover_color="#D92222",
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+        )
+        if CFG.get("asr_keep_model"):
+            self.chk_asr_keep.select()
+        self.chk_asr_keep.pack(anchor="w", padx=14, pady=(10, 2))
+        ctk.CTkLabel(
+            mod,
+            text=t("asr_keep_model_note"),
+            text_color=T["faint"],
+            font=ctk.CTkFont(family=BODY, size=10),
+            wraplength=360,
+            justify="left",
+        ).pack(anchor="w", padx=28, pady=(0, 12))
+
         # --- 1.5 Audio ---
         audio = accordion("audio", t("set_audio"))
         ctk.CTkLabel(
@@ -5354,6 +5385,9 @@ class SettingsWindow(ctk.CTkToplevel):
                 CFG["tr_device"] = self._tr_dev.get()
             if hasattr(self, "chk_tr_keep"):
                 CFG["tr_keep_model"] = bool(self.chk_tr_keep.get())
+        CFG["asr_keep_model"] = bool(self.chk_asr_keep.get())
+        if not CFG["asr_keep_model"]:
+            _unload_model()
         _set_autostart(CFG["autostart_win"])
         if old_device != CFG["device_choice"]:
             dev_name = (
@@ -5363,10 +5397,10 @@ class SettingsWindow(ctk.CTkToplevel):
             )
             self.app.on_log("info", t("log_device_changed", device=dev_name))
             try:
-                # reload model on device change
-                _state["model"] = None
-                _state["model_name_loaded"] = None
-                threading.Thread(target=_load_model, daemon=True).start()
+                # reload model on device change (only if it should stay loaded)
+                _unload_model()
+                if CFG.get("asr_keep_model"):
+                    threading.Thread(target=_load_model, daemon=True).start()
             except Exception:
                 pass
         CFG["topmost"] = bool(self.chk_top.get())
@@ -5392,9 +5426,8 @@ class SettingsWindow(ctk.CTkToplevel):
             self.app.on_log("error", t("set_hotkey_fail", err=str(e)))
 
         if old_model != CFG["model"]:
-            _state["model"] = None
-            _state["model_name_loaded"] = None
-            if mm.is_downloaded(CFG["model"]):
+            _unload_model()
+            if CFG.get("asr_keep_model") and mm.is_downloaded(CFG["model"]):
                 threading.Thread(target=_load_model, daemon=True).start()
 
         self.app.attributes("-topmost", CFG.get("topmost", False))
