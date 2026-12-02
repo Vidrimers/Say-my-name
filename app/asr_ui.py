@@ -4476,6 +4476,7 @@ class SettingsWindow(ctk.CTkToplevel):
 
         provs = [
             ("deepl", t("tr_prov_deepl")),
+            ("cloudflare", t("asr_prov_cf")),
             ("openai", t("tr_prov_openai")),
             ("claude", t("tr_prov_claude")),
             ("gemini", t("tr_prov_gemini")),
@@ -4541,13 +4542,14 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.ent_tr_model.insert(0, CFG.get("tr_model", ""))
 
-        ctk.CTkLabel(
+        self.lbl_tr_key = ctk.CTkLabel(
             box,
             text=t("tr_api_key"),
             anchor="w",
             font=ctk.CTkFont(family=BODY, size=12),
             text_color=T["muted"],
-        ).pack(fill="x", padx=14, pady=(6, 2))
+        )
+        self.lbl_tr_key.pack(fill="x", padx=14, pady=(6, 2))
         self.ent_tr_key = ctk.CTkEntry(
             box,
             placeholder_text=t("tr_api_key_ph"),
@@ -4560,6 +4562,43 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.ent_tr_key.insert(0, CFG.get("tr_api_key", ""))
         self.ent_tr_key.pack(fill="x", padx=14, pady=(0, 8))
+
+        # shared Cloudflare credentials (same pair the ASR API uses)
+        self.lbl_tr_cf_account = ctk.CTkLabel(
+            box,
+            text=t("asr_cf_account"),
+            anchor="w",
+            font=ctk.CTkFont(family=BODY, size=12),
+            text_color=T["muted"],
+        )
+        self.ent_tr_cf_account = ctk.CTkEntry(
+            box,
+            placeholder_text=t("asr_cf_account_ph"),
+            corner_radius=0,
+            fg_color=T["panel"],
+            border_color=T["line"],
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+        )
+        self.ent_tr_cf_account.insert(0, CFG.get("cf_account_id", ""))
+        self.lbl_tr_cf_key = ctk.CTkLabel(
+            box,
+            text=t("tr_api_key"),
+            anchor="w",
+            font=ctk.CTkFont(family=BODY, size=12),
+            text_color=T["muted"],
+        )
+        self.ent_tr_cf_key = ctk.CTkEntry(
+            box,
+            placeholder_text=t("tr_api_key_ph"),
+            corner_radius=0,
+            fg_color=T["panel"],
+            border_color=T["line"],
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+            show="*",
+        )
+        self.ent_tr_cf_key.insert(0, CFG.get("cf_api_key", ""))
 
         # test row
         t_row = ctk.CTkFrame(box, fg_color="transparent")
@@ -4598,10 +4637,11 @@ class SettingsWindow(ctk.CTkToplevel):
 
     def _tr_url_visible(self) -> None:
         prov = self._current_tr_prov()
+        cf = prov == "cloudflare"
         # base url for openai-style (openai/custom/openrouter/claude/gemini)
         show = prov in ("custom", "openai", "openrouter", "claude", "gemini")
-        # model name for LLM providers
-        show_model = prov in ("custom", "openai", "openrouter", "claude", "gemini", "mimo")
+        # model name for LLM providers + Cloudflare Workers AI
+        show_model = prov in ("custom", "openai", "openrouter", "claude", "gemini", "mimo", "cloudflare")
         if show:
             self.lbl_base.pack(fill="x", padx=14, pady=(6, 2))
             self.ent_base.pack(fill="x", padx=14, pady=(0, 6))
@@ -4614,6 +4654,21 @@ class SettingsWindow(ctk.CTkToplevel):
         else:
             self.lbl_model.pack_forget()
             self.ent_tr_model.pack_forget()
+        # credentials: shared Cloudflare pair (Account ID + token) vs one API key
+        if cf:
+            self.lbl_tr_key.pack_forget()
+            self.ent_tr_key.pack_forget()
+            self.lbl_tr_cf_account.pack(fill="x", padx=14, pady=(6, 2))
+            self.ent_tr_cf_account.pack(fill="x", padx=14, pady=(0, 8))
+            self.lbl_tr_cf_key.pack(fill="x", padx=14, pady=(6, 2))
+            self.ent_tr_cf_key.pack(fill="x", padx=14, pady=(0, 8))
+        else:
+            self.lbl_tr_cf_account.pack_forget()
+            self.ent_tr_cf_account.pack_forget()
+            self.lbl_tr_cf_key.pack_forget()
+            self.ent_tr_cf_key.pack_forget()
+            self.lbl_tr_key.pack(fill="x", padx=14, pady=(6, 2))
+            self.ent_tr_key.pack(fill="x", padx=14, pady=(0, 8))
 
     def _on_tr_prov(self, _name: str) -> None:
         self._tr_url_visible()
@@ -4655,6 +4710,8 @@ class SettingsWindow(ctk.CTkToplevel):
             "tr_base_url": self.ent_base.get().strip(),
             "tr_model": self.ent_tr_model.get().strip(),
             "tr_lang_to": lang_v,
+            "cf_account_id": self.ent_tr_cf_account.get().strip(),
+            "cf_api_key": self.ent_tr_cf_key.get().strip(),
         }
 
     def _build_tr_local(self, box) -> None:
@@ -5531,6 +5588,8 @@ class SettingsWindow(ctk.CTkToplevel):
                 CFG["tr_base_url"] = snap.get("tr_base_url", "")
                 CFG["tr_model"] = snap.get("tr_model", "")
                 CFG["tr_provider"] = snap["tr_provider"]
+                CFG["cf_account_id"] = snap.get("cf_account_id", "")
+                CFG["cf_api_key"] = snap.get("cf_api_key", "")
             # language is shared by api and local
             CFG["tr_lang_to"] = self.sel_tr_lang.get() or "auto"
             if hasattr(self, "chk_tr_hotkey_only"):

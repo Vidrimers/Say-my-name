@@ -15,7 +15,7 @@ import time
 import zipfile
 from pathlib import Path
 
-__version__ = "2026.12.2"
+__version__ = "2026.12.3"
 
 REPO = "Vidrimers/Say-my-name"
 RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"

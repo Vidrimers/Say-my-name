@@ -51,12 +51,44 @@ def _clean_translated(text: str) -> str:
     return s
 
 
+def _cloudflare_mt(text: str, cfg: dict, lang: str) -> str:
+    """Cloudflare Workers AI m2m100 — shared BYOK credentials with ASR."""
+    import urllib.request
+
+    account = (cfg.get("cf_account_id") or "").strip()
+    key = (cfg.get("cf_api_key") or "").strip()
+    if not account or not key:
+        raise RuntimeError("No API key")
+    tgt = lang if lang not in ("", "auto") else "en"
+    src = _state_src_lang() or "ru"
+    if src == tgt:
+        return text
+    model = (cfg.get("tr_model") or "").strip()
+    if not model.startswith("@cf/"):
+        model = "@cf/meta/m2m100-1.2b"
+    req = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}",
+        data=json.dumps({"text": text, "source_lang": src, "target_lang": tgt}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        j = json.loads(r.read().decode())
+    res = j.get("result", j) if isinstance(j, dict) else j
+    if isinstance(res, str):
+        return res.strip()
+    return str(res.get("translated_text") or res.get("text") or "").strip()
+
+
 def translate_api(text: str, cfg: dict) -> str:
     provider = cfg.get("tr_provider", "mimo")
     key = (cfg.get("tr_api_key") or "").strip()
     lang = cfg.get("tr_lang_to", "auto")
     if not text.strip():
         return text
+
+    if provider == "cloudflare":
+        return _cloudflare_mt(text, cfg, lang)
+
     if not key:
         raise RuntimeError("No API key")
 
