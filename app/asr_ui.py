@@ -287,6 +287,7 @@ import version as app_version
 import gpu_info
 import mt_models
 import mt_translate
+import asr_api
 import tr_langs
 
 DEFAULT_CONFIG = {
@@ -320,6 +321,13 @@ DEFAULT_CONFIG = {
     "tr_lang_to": "auto",
     "tr_keep_model": False,
     "asr_keep_model": False,
+    "asr_mode": "local",
+    "asr_provider": "cloudflare",
+    "cf_account_id": "",
+    "cf_api_key": "",
+    "asr_base_url": "",
+    "asr_model": "",
+    "asr_api_key": "",
     "tr_hotkey_only": False,
     "tr_hotkey": "",
     "tr_local_model": "opus-mt-en-ru",
@@ -502,6 +510,8 @@ def _unload_model() -> None:
 
 
 def _transcribe(audio: bytes) -> str:
+    if CFG.get("asr_mode") == "api":
+        return asr_api.transcribe_api(audio, CFG)
     model = _load_model()
     try:
         bio = io.BytesIO(audio)
@@ -556,7 +566,17 @@ def _stop_and_process() -> None:
     try:
         audio = _wav_bytes(_state["frames"])
         t0 = time.monotonic()
-        text = _transcribe(audio)
+        try:
+            text = _transcribe(audio)
+        except Exception as e:
+            err = str(e)
+            if "ASR_NO_KEY" in err:
+                _emit("error", "log_asr_no_key")
+            elif "ASR_FAIL" in err:
+                _emit("error", "log_asr_fail", err=err)
+            else:
+                raise
+            return
         dt = time.monotonic() - t0
         if not text:
             _emit("warn", "log_empty")
@@ -3484,8 +3504,27 @@ class SettingsWindow(ctk.CTkToplevel):
         # --- 2. Model ---
         mod = accordion("model", t("set_model"))
 
+        # mode: local model / API (mirrors the translation accordion)
+        self._asr_mode = ctk.StringVar(value=CFG.get("asr_mode", "local"))
+        for _val, _lbl in (("local", t("tr_mode_local")), ("api", t("tr_mode_api"))):
+            ctk.CTkRadioButton(
+                mod,
+                text=_lbl,
+                variable=self._asr_mode,
+                value=_val,
+                font=ctk.CTkFont(family=BODY, size=12),
+                fg_color=T["red"],
+                command=self._sync_asr_mode,
+            ).pack(anchor="w", padx=14, pady=2)
+
+        self.asr_local_box = ctk.CTkFrame(mod, fg_color="transparent")
+        self.asr_api_box = ctk.CTkFrame(mod, fg_color="transparent")
+        self._asr_cache = {}
+        self._asr_prov_cur = CFG.get("asr_provider", "cloudflare")
+        self._sync_asr_mode()
+
         # 1) model select
-        m_row = ctk.CTkFrame(mod, fg_color="transparent")
+        m_row = ctk.CTkFrame(self.asr_local_box, fg_color="transparent")
         m_row.pack(fill="x", padx=14, pady=(12, 4))
         self.cmb_model = ctk.CTkOptionMenu(
             m_row,
@@ -3503,7 +3542,7 @@ class SettingsWindow(ctk.CTkToplevel):
         self.cmb_model.pack(side="left")
 
         # 2) status + download / delete
-        d_row = ctk.CTkFrame(mod, fg_color="transparent")
+        d_row = ctk.CTkFrame(self.asr_local_box, fg_color="transparent")
         d_row.pack(fill="x", padx=14, pady=(6, 2))
         self.d_row = d_row
         self.lbl_model_state = ctk.CTkLabel(
@@ -3545,18 +3584,18 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # 3) progress
         self.pbar = ctk.CTkProgressBar(
-            mod, height=4, corner_radius=0, progress_color=T["red"]
+            self.asr_local_box, height=4, corner_radius=0, progress_color=T["red"]
         )
         self.pbar.pack(fill="x", padx=14, pady=(4, 2))
         self.pbar.set(0)
         self.lbl_dl = ctk.CTkLabel(
-            mod, text="", anchor="w", font=ctk.CTkFont(family=BODY, size=11)
+            self.asr_local_box, text="", anchor="w", font=ctk.CTkFont(family=BODY, size=11)
         )
         self.lbl_dl.pack(fill="x", padx=14, pady=(0, 4))
 
         # 4) vram estimate
         self.lbl_vram = ctk.CTkLabel(
-            mod,
+            self.asr_local_box,
             text="",
             anchor="w",
             text_color=T["muted"],
@@ -3566,7 +3605,7 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # 5) device
         ctk.CTkLabel(
-            mod,
+            self.asr_local_box,
             text=t("set_device"),
             anchor="w",
             font=ctk.CTkFont(family=DISPLAY, size=12, weight="bold"),
@@ -3578,7 +3617,7 @@ class SettingsWindow(ctk.CTkToplevel):
         gpu_label = f'{t("device_gpu")} · {gpu_info.gpu_name() or "NVIDIA"}'
         cpu_label = f'{t("device_cpu")} · {gpu_info.cpu_name()}'
         self.rad_gpu = ctk.CTkRadioButton(
-            mod,
+            self.asr_local_box,
             text=gpu_label,
             variable=self._device_var,
             value="gpu",
@@ -3588,7 +3627,7 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.rad_gpu.pack(anchor="w", padx=14, pady=2)
         self.rad_cpu = ctk.CTkRadioButton(
-            mod,
+            self.asr_local_box,
             text=cpu_label,
             variable=self._device_var,
             value="cpu",
@@ -3606,7 +3645,7 @@ class SettingsWindow(ctk.CTkToplevel):
         if not nvidia:
             self.rad_gpu.configure(state="disabled", text_color=T["faint"])
             tip = ctk.CTkLabel(
-                mod,
+                self.asr_local_box,
                 text=t("device_gpu_tooltip"),
                 text_color=T["faint"],
                 font=ctk.CTkFont(family=BODY, size=10),
@@ -3632,14 +3671,14 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # 6) path + open folder
         ctk.CTkLabel(
-            mod,
+            self.asr_local_box,
             text=t("set_models_path"),
             anchor="w",
             font=ctk.CTkFont(family=DISPLAY, size=12, weight="bold"),
             text_color=T["muted"],
         ).pack(fill="x", padx=14, pady=(10, 4))
 
-        p_row = ctk.CTkFrame(mod, fg_color="transparent")
+        p_row = ctk.CTkFrame(self.asr_local_box, fg_color="transparent")
         p_row.pack(fill="x", padx=14, pady=(0, 12))
         self.lbl_path = ctk.CTkLabel(
             p_row,
@@ -3666,7 +3705,7 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # 7) keep model in memory
         self.chk_asr_keep = ctk.CTkCheckBox(
-            mod,
+            self.asr_local_box,
             text=t("asr_keep_model"),
             corner_radius=0,
             fg_color=T["red"],
@@ -3678,7 +3717,7 @@ class SettingsWindow(ctk.CTkToplevel):
             self.chk_asr_keep.select()
         self.chk_asr_keep.pack(anchor="w", padx=14, pady=(10, 2))
         ctk.CTkLabel(
-            mod,
+            self.asr_local_box,
             text=t("asr_keep_model_note"),
             text_color=T["faint"],
             font=ctk.CTkFont(family=BODY, size=10),
@@ -4307,6 +4346,124 @@ class SettingsWindow(ctk.CTkToplevel):
             return "break"
 
         self.bind_all("<MouseWheel>", _on_wheel, add="+")
+
+    def _sync_asr_mode(self) -> None:
+        if self._asr_mode.get() == "api":
+            self.asr_local_box.pack_forget()
+            self._sync_asr_prov()
+            self.asr_api_box.pack(fill="x", pady=(0, 8))
+        else:
+            self.asr_api_box.pack_forget()
+            self.asr_local_box.pack(fill="x", pady=(0, 8))
+
+    def _sync_asr_prov(self) -> None:
+        self._asr_write_cache()
+        for w in list(self.asr_api_box.winfo_children()):
+            w.destroy()
+        self._build_asr_api(self.asr_api_box)
+
+    def _on_asr_prov(self, name: str) -> None:
+        self._asr_prov_cur = next(
+            (k for k, n in self._asr_prov_names.items() if n == name), "cloudflare"
+        )
+        self._sync_asr_prov()
+
+    def _asr_write_cache(self) -> None:
+        c = dict(getattr(self, "_asr_cache", None) or {})
+        for attr, key in (
+            ("ent_asr_account", "cf_account_id"),
+            ("ent_asr_cf_key", "cf_api_key"),
+            ("ent_asr_base", "asr_base_url"),
+            ("ent_asr_model", "asr_model"),
+            ("ent_asr_key", "asr_api_key"),
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    c[key] = w.get().strip()
+                except Exception:
+                    pass
+        self._asr_cache = c
+
+    def _asr_val(self, key: str) -> str:
+        c = getattr(self, "_asr_cache", None) or {}
+        if c.get(key) is not None:
+            return c[key]
+        return str(CFG.get(key) or "")
+
+    def _build_asr_api(self, box) -> None:
+        ctk.CTkLabel(
+            box,
+            text=t("tr_provider"),
+            anchor="w",
+            font=ctk.CTkFont(family=BODY, size=12),
+            text_color=T["muted"],
+        ).pack(fill="x", padx=14, pady=(4, 2))
+
+        provs = [
+            ("cloudflare", t("asr_prov_cf")),
+            ("openai", t("asr_prov_openai")),
+        ]
+        self._asr_prov_ids = [k for k, _ in provs]
+        self._asr_prov_names = {k: n for k, n in provs}
+        cur = self._asr_prov_cur
+        if cur not in self._asr_prov_ids:
+            cur = "cloudflare"
+        self._asr_prov_cur = cur
+
+        self.cmb_asr_prov = ctk.CTkOptionMenu(
+            box,
+            values=[n for _, n in provs],
+            width=220,
+            corner_radius=0,
+            fg_color=T["panel"],
+            button_color=T["line"],
+            text_color=T["text"],
+            font=ctk.CTkFont(family=BODY, size=12),
+            command=self._on_asr_prov,
+        )
+        self.cmb_asr_prov.set(self._asr_prov_names[cur])
+        self.cmb_asr_prov.pack(anchor="w", padx=14, pady=(0, 6))
+
+        def _entry(key: str, label: str, ph: str, secret: bool = False) -> None:
+            ctk.CTkLabel(
+                box,
+                text=label,
+                anchor="w",
+                font=ctk.CTkFont(family=BODY, size=12),
+                text_color=T["muted"],
+            ).pack(fill="x", padx=14, pady=(6, 2))
+            ent = ctk.CTkEntry(
+                box,
+                placeholder_text=ph,
+                corner_radius=0,
+                fg_color=T["panel"],
+                border_color=T["line"],
+                text_color=T["text"],
+                font=ctk.CTkFont(family=BODY, size=12),
+                show="*" if secret else "",
+            )
+            ent.insert(0, self._asr_val(key))
+            ent.pack(fill="x", padx=14, pady=(0, 8))
+            return ent
+
+        if cur == "cloudflare":
+            self.ent_asr_account = _entry(
+                "cf_account_id", t("asr_cf_account"), t("asr_cf_account_ph")
+            )
+            self.ent_asr_cf_key = _entry(
+                "cf_api_key", t("tr_api_key"), t("tr_api_key_ph"), secret=True
+            )
+        else:
+            self.ent_asr_base = _entry(
+                "asr_base_url", t("tr_base_url"), t("tr_base_url_ph")
+            )
+            self.ent_asr_model = _entry(
+                "asr_model", t("tr_model_name"), t("tr_model_name_ph")
+            )
+            self.ent_asr_key = _entry(
+                "asr_api_key", t("tr_api_key"), t("tr_api_key_ph"), secret=True
+            )
 
     def _build_tr_api(self, box) -> None:
         ctk.CTkLabel(
@@ -5386,6 +5543,12 @@ class SettingsWindow(ctk.CTkToplevel):
             if hasattr(self, "chk_tr_keep"):
                 CFG["tr_keep_model"] = bool(self.chk_tr_keep.get())
         CFG["asr_keep_model"] = bool(self.chk_asr_keep.get())
+        self._asr_write_cache()
+        CFG["asr_mode"] = self._asr_mode.get()
+        CFG["asr_provider"] = getattr(self, "_asr_prov_cur", "cloudflare")
+        for _k in ("cf_account_id", "cf_api_key", "asr_base_url", "asr_model", "asr_api_key"):
+            if _k in self._asr_cache:
+                CFG[_k] = self._asr_cache[_k]
         if not CFG["asr_keep_model"]:
             _unload_model()
         _set_autostart(CFG["autostart_win"])
